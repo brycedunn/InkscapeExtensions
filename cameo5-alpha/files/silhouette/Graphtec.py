@@ -376,7 +376,9 @@ class SilhouetteCameo:
   def _poll_status(self, timeout=5000):
     """status() for the polling loop.
 
-       Returns None if the device did not answer in time. On a stream
+       Returns None if the device did not answer in time (a BLE read
+       TimeoutError, or the b'None' placeholder status() returns after a
+       USB read error). On a stream
        transport that is NOT evidence of a broken link: writes are queued
        asynchronously, so a status query can sit behind a kilobyte of
        undelivered plot data while the device chews through it. Silence
@@ -386,14 +388,20 @@ class SilhouetteCameo:
        A genuine ConnectionError (helper process gone, socket closed by
        peer) is NOT caught here and propagates immediately."""
     try:
-      return self.status(timeout=timeout)
+      state = self.status(timeout=timeout)
     except TimeoutError as e:
       print("status query timed out, device still busy: %s" % e, file=self.log)
       return None
+    return None if state == b'None' else state
 
   def wait_for_ready(self, timeout=30, poll_interval=None, verbose=False):
     """Poll the device until it reports 'ready', or until timeout seconds
        of wall clock have elapsed.
+
+       At the deadline, a device that has been answering ('moving',
+       'unloaded') is not an error: the last state is returned and the
+       caller carries on. TimeoutError is raised only if not a single
+       status query was answered during the whole wait.
 
        poll_interval is the *initial* interval; it backs off geometrically
        up to POLL_CEILING so that a long cut does not flood a slow
@@ -402,14 +410,14 @@ class SilhouetteCameo:
        A query that goes unanswered is treated as 'device still busy', not
        as a failure: on a queued transport the status request waits behind
        whatever plot data has not been delivered yet, so silence is the
-       expected behaviour during a long cut. Only the wall-clock deadline
-       ends the wait, or a hard ConnectionError raised from underneath."""
+       expected behaviour during a long cut."""
     # get_version() is likely to timeout here...
     # if verbose: print("device version: '%s'" % s.get_version(), file=sys.stderr)
     if poll_interval is None:
       poll_interval = self.poll_interval
 
     state = self._poll_status()
+    answered = state is not None
     if state is None:
       # The very first query after a write is the most likely to go
       # unanswered, because the device is still chewing on the chunk we
@@ -427,12 +435,13 @@ class SilhouetteCameo:
     i = 0
 
     while state != 'ready':
-      if state in ('None', b'None'):
-        raise NotImplementedError("Waiting for ready but no device exists.")
       if time.monotonic() >= deadline:
-        raise TimeoutError(
-          "device did not become ready within %gs (last known state: %s, "
-          "%d unanswered status queries)" % (timeout, state, silent))
+        if not answered:
+          raise TimeoutError(
+            "device did not answer any status query within %gs" % timeout)
+        print("still not ready after %gs (last known state: %s), continuing"
+              % (timeout, state), file=self.log)
+        break
 
       i += 1
       remaining = max(deadline - time.monotonic(), 0.0)
@@ -462,6 +471,7 @@ class SilhouetteCameo:
               file=self.log)
         silent = 0
       state = new_state
+      answered = True
 
     if verbose: print("",file=sys.stderr)
     return state
@@ -672,6 +682,7 @@ class SilhouetteCameo:
             pressure = self.hardware['max_pressure']
         else:
           if pressure > 33: pressure = 33
+        if pressure <  1: pressure = 1
         self.send_command(tool.pressure(pressure))
         print("pressure: %d" % pressure, file=self.log)
 
@@ -699,9 +710,8 @@ class SilhouetteCameo:
         self.send_command(tool.sharpen_corners(sharpencorners_start, sharpencorners_end))
 
       # set pressure a second time (don't know why, just reproducing)
+      # already clamped to the device's limit above
       if pressure is not None:
-        if pressure <  1: pressure = 1
-        if pressure > 33: pressure = 33
         self.send_command(tool.pressure(pressure))
         print("pressure: %d" % pressure, file=self.log)
         self.send_command(self.acceleration_cmd(3))

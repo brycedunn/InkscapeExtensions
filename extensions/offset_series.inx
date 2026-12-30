@@ -72,6 +72,10 @@ ENGINES
                     ring afterwards in Path Effects. Flatten with
                     Path &gt; Object to Path when you are done.
 
+                    If the copies all sit on top of the original,
+                    Inkscape has not drawn the effect yet: press
+                    Ctrl+A, then the right and left arrow keys.
+
   Flatten now       Approximates curves as polylines and offsets
                     them with the Clipper library. Output is plain
                     static path data. Requires pyclipper in

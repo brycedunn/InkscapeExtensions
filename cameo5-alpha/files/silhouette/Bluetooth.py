@@ -358,8 +358,8 @@ class SilhouetteBleSerialConnection(SilhouetteCameoConnection):
                 chunk = self._recv_once(
                     max(size - len(buf), 1), min(per_attempt, remaining)
                 )
-            except TimeoutError:
-                # socket.timeout is an alias of TimeoutError on py3.10+.
+            except socket.timeout:
+                # Not the same class as TimeoutError before Python 3.10.
                 if not self._proc_alive():
                     raise ConnectionError(
                         "ble_serial helper process died while waiting for a "
@@ -439,7 +439,7 @@ class SilhouetteBleSerialConnection(SilhouetteCameoConnection):
                 sent_total += sent
                 if self.progress_cb:
                     self.progress_cb(sent_total, len(data), "")
-            except TimeoutError as e:
+            except socket.timeout as e:
                 if not self._proc_alive():
                     raise ConnectionError(
                         "ble_serial helper process died mid-write"

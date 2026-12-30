@@ -29,6 +29,20 @@ CLIPPER_SCALE = 1000.0
 NS_PATH_EFFECT = inkex.addNS("path-effect", "inkscape")
 NS_ORIGINAL_D = inkex.addNS("original-d", "inkscape")
 
+# Stars, polygons, arcs and spirals are rebuilt by Inkscape from these, which
+# silently overrides `d`. They have to come off the copies.
+SHAPE_PARAMS = [
+    inkex.addNS(name, "sodipodi")
+    for name in (
+        "type", "sides", "cx", "cy", "r1", "r2", "arg1", "arg2", "rx", "ry",
+        "start", "end", "open", "arc-type", "radius", "revolution",
+        "expansion", "t0", "argument",
+    )
+] + [
+    inkex.addNS(name, "inkscape")
+    for name in ("flatsided", "rounded", "randomized")
+]
+
 
 class OffsetSeries(inkex.EffectExtension):
     """Generate a series of evenly spaced offsets from each selected path."""
@@ -75,7 +89,8 @@ class OffsetSeries(inkex.EffectExtension):
             made = 0
             for index, dist in enumerate(distances):
                 if self.options.method == "clipper":
-                    new = self.offset_via_clipper(template, dist, scale)
+                    new = self.offset_via_clipper(template, dist, scale,
+                                                  self.fill_rule(elem))
                 else:
                     new = self.offset_via_lpe(template, dist)
                 if new is None:
@@ -90,7 +105,9 @@ class OffsetSeries(inkex.EffectExtension):
                     "No offsets produced for {}; the shape may be smaller "
                     "than the total inset distance.".format(elem.get_id())
                 )
-            if not self.options.keep_original:
+                if self.options.group:
+                    container.delete()
+            elif not self.options.keep_original:
                 elem.delete()
 
     # ------------------------------------------------------------- selection
@@ -143,8 +160,8 @@ class OffsetSeries(inkex.EffectExtension):
 
     @staticmethod
     def source_d(elem):
-        """Geometry of an element, honouring any live path effect already on it."""
-        return elem.get(NS_ORIGINAL_D) or elem.get("d")
+        """Geometry as drawn: `d` holds the result of any live path effect."""
+        return elem.get("d") or elem.get(NS_ORIGINAL_D)
 
     def fresh_copy(self, template):
         """A deep copy of the template with its identity and any LPE stripped."""
@@ -152,6 +169,8 @@ class OffsetSeries(inkex.EffectExtension):
         new.set_id(self.svg.get_unique_id("offset"))
         new.attrib.pop(NS_PATH_EFFECT, None)
         new.attrib.pop(NS_ORIGINAL_D, None)
+        for key in SHAPE_PARAMS:
+            new.attrib.pop(key, None)
         return new
 
     def apply_fade(self, elem, index, total):
@@ -217,10 +236,35 @@ class OffsetSeries(inkex.EffectExtension):
             )
         return pyclipper
 
-    def offset_via_clipper(self, template, dist, scale):
+    @staticmethod
+    def fill_rule(elem):
+        """Rule deciding which subpaths are holes. Unfilled outlines have no
+        visible rule, so treat a nested contour as a hole."""
+        style = elem.specified_style()
+        if str(style.get("fill")) == "none":
+            return "evenodd"
+        return str(style.get("fill-rule") or "nonzero")
+
+    def normalise(self, polygons, rule):
+        """Union closed polygons so outers and holes wind oppositely."""
+        pc = self.clipper
+        polygons = [p for p in polygons if len(p) >= 3]
+        if not polygons:
+            return []
+        fill = pc.PFT_EVENODD if rule == "evenodd" else pc.PFT_NONZERO
+        union = pc.Pyclipper()
+        try:
+            union.AddPaths(polygons, pc.PT_SUBJECT, True)
+        except pc.ClipperException:  # every polygon is degenerate
+            return []
+        return union.Execute(pc.CT_UNION, fill, fill)
+
+    def offset_via_clipper(self, template, dist, scale, rule):
         """Flatten the path, offset the polygons, rebuild a static path."""
         pc = self.clipper
         subject, closed = self.flatten(template)
+        if closed:
+            subject = self.normalise(subject, rule)
         if not subject:
             return None
 

@@ -299,7 +299,9 @@ class CrosshatchFill(inkex.EffectExtension):
         xs_rot = [e[0] for e in edges] + [e[2] for e in edges]
         xmin, xmax = min(xs_rot), max(xs_rot)
 
-        offsets = self.hatch_offsets(ymin, ymax, angle, bbox, cfg)
+        offsets = self.hatch_offsets(
+            ymin, ymax, (xmin + xmax) / 2.0, angle, bbox, cfg
+        )
         clip_mode = cfg["clip_mode"]
         segments = []
 
@@ -318,7 +320,7 @@ class CrosshatchFill(inkex.EffectExtension):
 
         return segments
 
-    def hatch_offsets(self, ymin, ymax, angle, bbox, cfg):
+    def hatch_offsets(self, ymin, ymax, xmid, angle, bbox, cfg):
         """Yield hatch-line offsets along the rotated y-axis.
 
         Uniform mode snaps offsets to a global grid so that separately hatched
@@ -348,10 +350,10 @@ class CrosshatchFill(inkex.EffectExtension):
         y = ymin
         while y <= ymax:
             offsets.append(y)
-            # Anchor: the point of this hatch line nearest the origin, rotated
-            # back into absolute coordinates, then projected onto the axis.
-            ax = -y * math.sin(angle)
-            ay = y * math.cos(angle)
+            # Anchor: the point of this hatch line level with the middle of
+            # the shape, rotated back into absolute coordinates, then
+            # projected onto the axis.
+            ax, ay = rotate_pt(xmid, y, math.cos(angle), math.sin(angle))
             u = 0.0 if span < 1e-9 else (ax * gx + ay * gy - pmin) / span
             u = min(1.0, max(0.0, u))
             step = max(d_min + u * (d_max - d_min), 1e-4)

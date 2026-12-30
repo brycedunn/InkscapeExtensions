@@ -26,6 +26,12 @@ If a machine already has these files in Inkscape's system folder
 (for example `C:\Program Files\Inkscape\share\inkscape\extensions`),
 remove those copies first so there are not two versions.
 
+## Offset Series: copies not showing
+
+With the default "Live path effect" engine, Inkscape 1.2.2 leaves the copies
+drawn on top of the original until they change. Press Ctrl+A, then the right
+arrow and left arrow keys, and the offsets appear.
+
 ## Dependencies
 
 * Crosshatch Fill: none beyond Inkscape.
@@ -41,7 +47,7 @@ commit `740fbf528654f1b64852d07e6ac717c0e80383d5` (bt-update_ble download). Four
 (2026); `cameo5-alpha.patch` shows every change.
 
 * Adds device definitions for the Cameo 5 Alpha and Alpha Plus
-* Bluetooth: retries, reconnect, logging, larger write size, several crash and hang fixes
+* Bluetooth: retries, logging, larger write size, several crash and hang fixes
 * The Alpha definitions use `margin_left_mm: -6.0`, an experimental value for
   cross-cutting. Check alignment on your machine. Alpha Plus is untested.
 * Use USB for long cuts. Bluetooth drops while the motors are running.
