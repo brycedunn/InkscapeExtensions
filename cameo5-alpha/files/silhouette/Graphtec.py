@@ -1,0 +1,1204 @@
+# (c) 2013,2014 jw@suse.de
+# (c) 2016 juewei@fabmail.org
+# (c) 2016 Alexander Wenger
+# (c) 2017 Johann Gail
+#
+# Distribute under GPLv2 or ask.
+#
+# Driver for a Graphtec Silhouette Cameo plotter.
+# modeled after https://github.com/nosliwneb/robocut.git
+# https://github.com/pmonta/gerber2graphtec/blob/master/file2graphtec
+#
+# Native resolution of the plotter is 0.05mm -- All movements are integer multiples of this.
+#
+# 2015-06-04, juewei@fabmail.org using print_function. added wait_for_ready().
+#             plot(bboxonly=None) is now the special case for not doing anything. False is normal plot.
+# 2015-06-05  Renamed cut_bbox() to find_bbox(). It does not cut anything.
+# 2015-06-06  refactored plot_cmds() from plot().
+# 2016-05-16  no reset per default, this helps usbip.
+# 2016-05-21  detect python-usb < 1.0 and give instructions.
+# 2017-04-20  Adding Cameo3 USB IDs
+# 2020-06-    Adding Cameo4 and refactor code
+# 2021-06-03  Adding Cameo4 Pro
+# 2021-06-05  Allow commands to be transcribed to file, for later (re-)sending
+# 2025-06-30  Add Portrait4 and matching 8.5x12 cutting mat definition
+
+import os
+import re
+import sys
+import time
+
+import usb
+
+from silhouette.DeviceConstants import *
+from silhouette.connection import SilhouetteCameoConnection
+
+# sys.path.append(os.path.dirname(os.path.abspath(__file__)) + '/pyusb-1.0.2')      # have a pyusb fallback
+
+def _bbox_extend(bb, x, y):
+    # The coordinate system origin is in the top lefthand corner.
+    # Downwards and rightwards we count positive. Just like SVG or HPGL.
+    # Thus lly is a higher number than ury
+    if not 'llx' in bb or x < bb['llx']: bb['llx'] = x
+    if not 'urx' in bb or x > bb['urx']: bb['urx'] = x
+    if not 'lly' in bb or y > bb['lly']: bb['lly'] = y
+    if not 'ury' in bb or y < bb['ury']: bb['ury'] = y
+
+
+#   1   mm =   20 SU
+#   1   in =  508 SU
+#   8.5 in = 4318 SU
+#  11   in = 5588 SU
+
+def _mm_2_SU(mm):
+  """Convert mm to SU (SilhuetteUnit) using round
+
+  Parameters
+  ----------
+      mm : int, float
+          input millimetre
+
+  Returns
+  -------
+      int
+          output SU
+  """
+  return int(round(mm * 20.0))
+
+def _inch_2_SU(inch):
+  """Convert inch to SU (SilhuetteUnit) using round
+
+  Parameters
+  ----------
+      inch : int, float
+          input inch
+
+  Returns
+  -------
+      int
+          output SU
+  """
+  return int(round(inch * 508.0))
+
+def to_bytes(b_or_s):
+  """Ensure a value is bytes"""
+  if isinstance(b_or_s, str): return b_or_s.encode()
+  if isinstance(b_or_s, bytes): return b_or_s
+  raise TypeError("Value must be a string or bytes.")
+
+def delimit_commands(cmd_or_list):
+  """
+     Convert a command or list of commands into a properly
+     delimited byte sequence.
+  """
+  lst = cmd_or_list if isinstance(cmd_or_list, list) else [cmd_or_list]
+  return b''.join(to_bytes(c) + CMD_ETX for c in lst)
+
+
+
+class SilhouetteCameoTool:
+  def __init__(self, toolholder=1):
+    if toolholder is None:
+      toolholder = 1
+    self.toolholder = toolholder
+
+  def select(self):
+    """ select tool command """
+    return "J%d" % self.toolholder
+
+  def pressure(self, pressure):
+    """ set pressure command """
+    return "FX%d,%d" % (pressure, self.toolholder)
+
+  def speed(self, speed):
+    """ set speed command """
+    return "!%d,%d" % (speed, self.toolholder)
+
+  def depth(self, depth):
+    """ set depth command """
+    return "TF%d,%d" % (depth, self.toolholder)
+
+  def cutter_offset(self, xmm, ymm):
+    """ set cutter offset command using mm """
+    return "FC%d,%d,%d" % (_mm_2_SU(xmm), _mm_2_SU(ymm), self.toolholder)
+
+  def lift(self, lift):
+    """ set lift command """
+    if lift:
+      return "FE1,%d" % self.toolholder
+    else:
+      return "FE0,%d" % self.toolholder
+
+  def sharpen_corners(self, start, end):
+    return [
+      "FF%d,0,%d" % (start, self.toolholder),
+      "FF%d,%d,%d" % (start, end, self.toolholder)]
+
+
+class DummyPlotter(SilhouetteCameoConnection):
+
+  # Class data providing mock responses when there is no device:
+  mock_responses = {
+    CMD_ESC+CMD_ENQ: RESP_READY+CMD_ETX,
+    QUERY_FIRMWARE_VERSION+CMD_ETX: b'None '+CMD_ETX
+  }
+
+  def __init__(self):
+    self.mock_response = None
+    self.hardware = { 'name': 'Mock Silhouette Plotter' }
+
+  def write(self, data, is_query=False, timeout=10000):
+    if data in DummyPlotter.mock_responses:
+      self.mock_response = DummyPlotter.mock_responses[data]
+    return None
+
+  def read(self, *args, **kwargs):
+    data = self.mock_response
+    self.mock_response = None
+    return data
+
+class SilhouetteCameo:
+  def __init__(self, log=sys.stderr, cmdfile=None, inc_queries=False,
+               dry_run=False, progress_cb=None, force_hardware=None, connection_type="usb"):
+    """ This initializer simply finds the first known device.
+        The default paper alignment is left hand side for devices with known width
+        (currently Cameo and Portrait). Otherwise it is right hand side.
+        Use setup() to specify your needs.
+
+        If cmdfile is specified, it is taken as a file-like object in which to
+        record a transcript of all commands sent to the cutter. If inc_queries is
+        True, then that transcript further includes all of the queries sent to
+        the cutter (but not the responses read back). (The latter parameter
+        inc_queries has no effect when cmdfile is unspecified or falsy.)
+
+        If dry_run is True, no commands will be sent to the usb device. The device
+        is still searched for and queries to it are allowed, as the responses
+        might affect inkscape_silhouette's behavior during the dry run. (Note that
+        we might be dumping information from the run for later use that depends
+        on what device is being driven.) Of course, when dry_run is True, it is
+        allowed that there be no device currently attached.
+
+        The progress_cb is called with the following parameters:
+        int(strokes_done), int(strikes_total), str(status_flags)
+        The status_flags contain 't' when there was a (non-fatal) write timeout
+        on the device.
+    """
+    self.leftaligned = False            # True: only works for DEVICE with known hardware.width_mm
+    self.log = log
+    self.commands = cmdfile
+    self.inc_queries = inc_queries
+    self.dry_run = dry_run
+    self.progress_cb = progress_cb
+    self.margins_printed = None
+
+    self.connection_type = connection_type
+    # How often to poll the device for 'ready' while streaming a plot.
+    # USB round trips are sub-millisecond, so polling at 20Hz is free.
+    # A BLE round trip costs one connection interval (typically 30-100ms)
+    # in each direction, so 20Hz saturates the link with ENQ traffic and
+    # starves the actual plot data. See _wait_poll_ceiling for the backoff.
+    self.poll_interval = 0.25 if connection_type == "ble" else 0.05
+
+    # How much data safe_write hands to the transport before pausing for a
+    # status query. On USB the write is synchronous, so a large chunk is
+    # free. Over a queued transport the following ENQ waits behind every
+    # undelivered byte of this chunk, so a smaller chunk means the device
+    # can answer sooner and the wait stays observable rather than silent.
+    self.write_chunk_size = 512 if connection_type == "ble" else 1024
+
+    if self.dry_run:
+      self.connection = DummyPlotter()
+    elif connection_type == "usb":
+      from silhouette.Usb import SilhouetteCameoUSBConnection
+      self.connection = SilhouetteCameoUSBConnection(force_hardware, log, progress_cb)
+    elif connection_type == "ble":
+      print("starting ble connection", file=self.log)
+      from silhouette.Bluetooth import SilhouetteBleSerialConnection
+      self.connection = SilhouetteBleSerialConnection(log=self.log, progress_cb=progress_cb)
+    else:
+      raise KeyError(f"Unknown connection type '{connection_type}'")
+
+    if not force_hardware:
+      if not self.connection.hardware:
+        raise ValueError(f"Could not autodetect hardware type using '{connection_type}' connection")
+      self.hardware = self.connection.hardware
+    else:
+      dev = [dev for dev in DEVICE if dev["name"] == force_hardware]
+      if not dev:
+        raise KeyError(f"Unknown hardware '{force_hardware}'")
+      self.hardware = dev[0]
+
+    self.regmark = False                # not yet implemented. See robocut/Plotter.cpp:446
+    if 'width_mm' in self.hardware:
+      self.leftaligned = True
+    self.enable_sw_clipping = True
+    self.clip_fuzz = 0.05
+
+  def __del__(self, *args):
+    self.close()
+
+  def product_id(self):
+    return self.hardware['product_id'] if 'product_id' in self.hardware else None
+
+  def write(self, data, is_query=False, timeout=10000):
+    """Send a command to the device."""
+    # Capture command to transcript if there is one:
+    if self.commands and ((not is_query) or self.inc_queries):
+        self.commands.write(data)
+
+    # If there is no device, the only thing we might need to do is mock
+    # a response:
+    if self.connection is None:
+      if data in SilhouetteCameo.mock_responses:
+        self.mock_response = SilhouetteCameo.mock_responses[data]
+      return None
+
+    # If it is a dry run and not a query, we also do nothing:
+    if self.dry_run and not is_query:
+      return None
+
+    self.connection.write(data, is_query, timeout)
+
+
+  def safe_write(self, data):
+    """
+        Wrapper for write with special emphasis not overloading the cutter
+        with long commands.
+        Use this only for commands, not queries.
+    """
+
+    data = to_bytes(data)
+
+    # Silhouette Studio uses packet size of maximal 3k, 1k is default
+    safemaxchunksz = self.write_chunk_size
+    so = 0
+    while so < len(data):
+      safechunksz = min(safemaxchunksz, len(data)-so)
+      candidate = data[so:so+safechunksz]
+      # strip string candidate of unfinished command at its end
+      cut = candidate.rfind(CMD_ETX) + 1
+      if cut == 0:
+        # No command boundary within the chunk: a single command is longer
+        # than safemaxchunksz. Extend to the next boundary in the full data
+        # rather than sending an empty chunk forever.
+        nxt = data.find(CMD_ETX, so)
+        if nxt < 0:
+          raise ValueError('safe_write: data has no ETX terminator')
+        cut = nxt - so + 1
+      safechunk = candidate[0:cut] if cut <= len(candidate) else data[so:so+cut]
+      self.write(data = safechunk, is_query = False)
+      self.wait_for_ready(timeout=120, poll_interval=self.poll_interval)
+      so += len(safechunk)
+
+  def send_command(self, cmd, is_query = False, timeout=10000):
+    """ Sends a command or a list of commands """
+    self.write(delimit_commands(cmd), is_query=is_query, timeout=timeout)
+
+  def safe_send_command(self, cmd):
+    data = delimit_commands(cmd)
+    if len(data) == 0: return
+    self.safe_write(data)
+
+  def send_escape(self, esc, is_query=False):
+    """ Sends a Escape Command """
+    self.write(CMD_ESC + esc, is_query=is_query) # Concatenation will typecheck
+
+
+  def read(self, size=64, timeout=5000):
+    return self.connection.read(size, timeout)
+
+  def try_read(self, size=64, timeout=1000):
+    ret=None
+    try:
+      ret = self.read(size=size,timeout=timeout)
+      print("try_read got: '%s'" % ret)
+    except:
+      pass
+    return ret
+
+  def send_receive_command(self, cmd, tx_timeout=10000, rx_timeout=1000):
+    """ Sends a query and returns its response as a string """
+    self.send_command(cmd, is_query=True, timeout=tx_timeout)
+    try:
+      resp = self.read(timeout=rx_timeout)
+      if len(resp) > 1:
+        return resp[:-1].decode()
+    except:
+      pass
+    return None
+
+  def status(self, timeout=5000):
+    """Query the device status. This can return one of the three strings
+       'ready', 'moving', 'unloaded' or a raw (unknown) byte sequence.
+
+       Raises TimeoutError or ConnectionError if the transport could not
+       deliver a reply; callers that poll should treat those as transient
+       (see wait_for_ready) rather than fatal."""
+
+    # Status request.
+    self.send_escape(CMD_ENQ, is_query=True)
+    resp = b"None\x03"
+    try:
+      resp = self.read(timeout=timeout)
+    except usb.core.USBError as e:
+      print("usb.core.USBError:", e, file=self.log)
+      pass
+    if not resp:
+      # b'' from a stream transport means the peer hung up; None comes from
+      # the dummy plotter. Neither is a status, and neither should be
+      # indexed into.
+      raise ConnectionError('no status response from device')
+    if resp[-1] != CMD_ETX[0]:
+      raise ValueError('status response not terminated with 0x03: %s' % (resp[-1]))
+    return RESP_DECODING.get(bytes(resp[:-1]), bytes(resp[:-1]))
+
+  def get_tool_setup(self):
+    """ gets the type of the tools installed in Cameo 4 """
+
+    if self.product_id() not in PRODUCT_LINE_CAMEO4:
+      return 'none'
+
+    # tool setup request.
+    self.send_escape(CMD_NAK, is_query=True)
+    try:
+      resp = self.read(timeout=1000)
+      if len(resp) > 1:
+        return resp[:-1].decode()
+    except:
+      pass
+    return 'none'
+
+  # Cap for the adaptive poll backoff, and how many consecutive failed
+  # status queries to absorb before declaring the link dead.
+  POLL_CEILING = 1.0
+  POLL_BACKOFF = 1.5
+
+  def _poll_status(self, timeout=5000):
+    """status() for the polling loop.
+
+       Returns None if the device did not answer in time. On a stream
+       transport that is NOT evidence of a broken link: writes are queued
+       asynchronously, so a status query can sit behind a kilobyte of
+       undelivered plot data while the device chews through it. Silence
+       means 'still busy', and the caller's wall-clock deadline is what
+       decides when to give up.
+
+       A genuine ConnectionError (helper process gone, socket closed by
+       peer) is NOT caught here and propagates immediately."""
+    try:
+      return self.status(timeout=timeout)
+    except TimeoutError as e:
+      print("status query timed out, device still busy: %s" % e, file=self.log)
+      return None
+
+  def wait_for_ready(self, timeout=30, poll_interval=None, verbose=False):
+    """Poll the device until it reports 'ready', or until timeout seconds
+       of wall clock have elapsed.
+
+       poll_interval is the *initial* interval; it backs off geometrically
+       up to POLL_CEILING so that a long cut does not flood a slow
+       transport with ENQ queries.
+
+       A query that goes unanswered is treated as 'device still busy', not
+       as a failure: on a queued transport the status request waits behind
+       whatever plot data has not been delivered yet, so silence is the
+       expected behaviour during a long cut. Only the wall-clock deadline
+       ends the wait, or a hard ConnectionError raised from underneath."""
+    # get_version() is likely to timeout here...
+    # if verbose: print("device version: '%s'" % s.get_version(), file=sys.stderr)
+    if poll_interval is None:
+      poll_interval = self.poll_interval
+
+    state = self._poll_status()
+    if state is None:
+      # The very first query after a write is the most likely to go
+      # unanswered, because the device is still chewing on the chunk we
+      # just sent. Assume busy and let the loop below wait it out.
+      state = 'moving'
+    if self.dry_run:
+      # not actually sending commands, so don't really care about being ready
+      return state
+
+    # A wall-clock deadline, not a poll count: time spent inside status()
+    # is not free on every transport, and on BLE it dominates.
+    deadline = time.monotonic() + timeout
+    interval = poll_interval
+    silent = 0
+    i = 0
+
+    while state != 'ready':
+      if state in ('None', b'None'):
+        raise NotImplementedError("Waiting for ready but no device exists.")
+      if time.monotonic() >= deadline:
+        raise TimeoutError(
+          "device did not become ready within %gs (last known state: %s, "
+          "%d unanswered status queries)" % (timeout, state, silent))
+
+      i += 1
+      remaining = max(deadline - time.monotonic(), 0.0)
+      if verbose:
+        print(" %d: status=%s (%.0fs left)\r" % (i, state, remaining),
+              end='', file=sys.stderr)
+      else:
+        if state == 'unloaded':
+          print(" %d: please load media ...\r" % i, end='', file=sys.stderr)
+        elif remaining < timeout * 2 / 3:
+          print(" %d: status=%s\r" % (i, state), end='', file=sys.stderr)
+
+      time.sleep(min(interval, remaining))
+      interval = min(interval * self.POLL_BACKOFF, self.POLL_CEILING)
+
+      new_state = self._poll_status()
+      if new_state is None:
+        # No answer yet. Keep the previous state, back off harder so we
+        # are not adding queries to a transport that is already backed up,
+        # and let the deadline decide.
+        silent += 1
+        interval = min(interval * self.POLL_BACKOFF, self.POLL_CEILING)
+        continue
+
+      if silent:
+        print(" (device answered after %d silent queries)" % silent,
+              file=self.log)
+        silent = 0
+      state = new_state
+
+    if verbose: print("",file=sys.stderr)
+    return state
+
+  def initialize(self):
+    """Send the init command. Called by setup()."""
+    # taken from robocut/Plotter.cpp:331 ff
+    # Initialize plotter.
+    try:
+      self.send_escape(CMD_EOT)
+    except Exception as e:
+      raise ValueError("Write Exception: %s, %s errno=%s\n\nFailed to write the first 3 bytes. Permissions? inf-wizard?" % (type(e), e, e.errno))
+
+    # Initial palaver
+    print("Device Version: '%s'" % self.get_version(), file=self.log)
+
+    # Additional commands seen in init by Silhouette Studio
+    """
+    # Get Upper Left Coords: 2 six digit numbers.
+    resp = self.send_receive_command("[")
+    if resp:
+      # response '0,0'
+      print("[: '%s'" % resp, file=self.log)
+
+    # Get Lower Right Coordinates: 2 six digit numbers
+    resp = self.send_receive_command("U")
+    if resp:
+      # response '20320,4120' max. usable print range?
+      # response ' 20320,   3840' on Portrait
+      print("U: '%s'" % resp, file=self.log)
+
+    # Unknown: 1 five digit number. Maybe last speed set?
+    resp = self.send_receive_command("FQ0")
+    if resp:
+      # response '10'
+      # response '    5' on portrait
+      print("FQ0: '%s'" % resp, file=self.log)
+
+    # Unknown: 1 five digit number. Maybe last blade offset or last pressure?
+    resp = self.send_receive_command("FQ2")
+    if resp:
+      # response '18'
+      # response '   17' on portrait
+      print("FQ2: '%s'" % resp, file=self.log)
+    """
+
+    if self.product_id() in PRODUCT_LINE_CAMEO3_ON:
+
+      # Unknown: 2 five digit numbers. Probably machine stored calibration offset of the regmark sensor optics
+      resp = self.send_receive_command("TB71")
+      if resp:
+        # response '    0,    0' on portrait
+        print("TB71: '%s'" % resp, file=self.log)
+      # Unknown: 2 five digit numbers. Probably machine stored calibration factors of carriage and roller (carriage, roller / unit 1/100% i.e. 0.0001)
+      resp = self.send_receive_command("FA")
+      if resp:
+        # response '    0,    0' on portrait
+        print("FA: '%s'" % resp, file=self.log)
+
+    # Silhouette Studio does not appear to issue this command when using a cameo 4
+    if self.product_id() == PRODUCT_ID_SILHOUETTE_CAMEO3:
+      resp = self.send_receive_command("TC")
+      if resp:
+        # response '0,0'
+        print("TC: '%s'" % resp, file=self.log)
+
+  def get_version(self):
+    """Retrieve the firmware version string from the device."""
+    return self.send_receive_command(QUERY_FIRMWARE_VERSION, rx_timeout = 10000)
+
+  def set_boundary(self, top, left, bottom, right):
+    """ Sets boundary box """
+    self.send_command(["\\%d,%d" % (top, left), "Z%d,%d" % (bottom, right)])
+
+  def set_cutting_mat(self, cuttingmat, mediawidth, mediaheight):
+    """Setting Cutting mat only for Cameo 3 and 4
+
+    Parameters
+    ----------
+        cuttingmat : any key in CAMEO_MATS or None
+            type of the cutting mat
+        mediawidth : float
+            width of the media
+        mediaheight : float
+            height of the media
+    """
+    if self.product_id() not in PRODUCT_LINE_CAMEO3_ON:
+      return
+    mat_command = 'TG'
+
+    matparms = CAMEO_MATS.get(cuttingmat, ('0', False, False))
+    self.send_command(mat_command + matparms[0])
+
+    #FNx, x = 0 seem to be some kind of reset, x = 1: plotter head moves to other
+    # side of media (boundary check?), but next cut run will stall
+    #TB50,x: x = 1 landscape mode, x = 0 portrait mode
+    self.send_command(["FN0", "TB50,0"])
+
+    if matparms[1]:
+      # Note this does _not_ reproduce the \left,bot and Zright,top
+      # commands emitted by Silhouette Studio (see ../Commands.md), although
+      # it's close. Is that OK or are we creating potential (minor) problems?
+      self.set_boundary(
+        0, 0, _inch_2_SU(matparms[1]), _inch_2_SU(matparms[2]))
+    else:
+      bottom = _mm_2_SU(self.hardware['length_mm'] if 'length_mm' in self.hardware else mediaheight)
+      right = _mm_2_SU(self.hardware['width_mm'] if 'width_mm' in self.hardware else mediawidth)
+      self.set_boundary(0, 0, bottom, right)
+
+  def setup(self, media=132, speed=None, pressure=None, toolholder=None, pen=None, cuttingmat=None, sharpencorners=False, sharpencorners_start=0.1, sharpencorners_end=0.1, autoblade=False, depth=None, sw_clipping=True, clip_fuzz=0.05, trackenhancing=False, bladediameter=0.9, landscape=False, leftaligned=None, mediawidth=210.0, mediaheight=297.0, skip_init=False):
+    """Setup the Silhouette Device
+
+    Parameters
+    ----------
+        media : int, optional
+            range is [100..300], "Print Paper Light Weight". Defaults to 132.
+        speed : int, optional
+            range is [1..10] for Cameo3 and older,
+            range is [1..30] for Cameo4. Defaults to None, from paper (132 -> 10).
+        pressure : int, optional
+            range is [1..33], Notice: Cameo runs trackenhancing if you select a pressure of 19 or more. Defaults to None, from paper (132 -> 5).
+        toolholder : int, optional
+            range is [1..2]. Defaults to 1.
+        pen : bool, optional
+            media dependent. Defaults to None.
+        cuttingmat : Any key in CAMEO_MATS, optional
+            setting the cutting mat. Defaults to None.
+        sharpencorners : bool, optional
+            Defaults to False.
+        sharpencorners_start : float, optional
+            Defaults to 0.1.
+        sharpencorners_end : float, optional
+            Defaults to 0.1.
+        autoblade : bool, optional
+            Defaults to False.
+        depth : int, optional
+            range is [0..10] Defaults to None.
+        sw_clipping : bool, optional
+            Defaults to True.
+        clip_fuzz : float, optional
+            Defaults to 1/20 mm, the device resolution
+        trackenhancing : bool, optional
+            Defaults to False.
+        bladediameter : float, optional
+            Defaults to 0.9.
+        landscape : bool, optional
+            Defaults to False.
+        leftaligned : bool, optional
+            Loaded media is aligned left(=True) or right(=False). Defaults to device dependant.
+        mediawidth : float, optional
+            Defaults to 210.0.
+        mediaheight : float, optional
+            Defaults to 297.0.
+        skip_init : bool, optional
+            Defaults to False.
+    """
+
+
+    if leftaligned is not None:
+      self.leftaligned = leftaligned
+
+    if not skip_init:
+      self.initialize()
+
+      self.set_cutting_mat(cuttingmat, mediawidth, mediaheight)
+
+    if media is not None:
+      if media < 100 or media > 300: media = 300
+
+      # Silhouette Studio does not appear to issue this command
+      if self.product_id() not in PRODUCT_LINE_CAMEO3_ON and not skip_init:
+        self.send_command("FW%d" % media)
+
+      if pen is None:
+        if media == 113:
+          pen = True
+        else:
+          pen = False
+      for i in MEDIA:
+        if i[0] == media:
+          print("Media=%d, cap='%s', name='%s'" % (media, i[4], i[5]), file=self.log)
+          if pressure is None: pressure = i[1]
+          if speed is None:    speed = i[2]
+          if depth is None:    depth = i[3]
+          break
+
+    tool = SilhouetteCameoTool(toolholder)
+
+    if toolholder is None:
+      toolholder = 1
+
+    tool_setup = self.get_tool_setup()
+    if tool_setup == 'none':
+      current_tool = None
+    else:
+      current_tool = int(tool_setup.split(',')[toolholder - 1])
+
+    if self.product_id() in PRODUCTS_WITH_TWO_TOOLS:
+      self.send_command(tool.select())
+
+    print("toolholder: %d" % toolholder, file=self.log)
+
+    # cameo 4 sets some parameters two times (force, acceleration, Cutter offset)
+    if self.product_id() in PRODUCT_LINE_CAMEO4:
+      if pressure is not None:
+        if 'max_pressure' in self.hardware:
+          if pressure > self.hardware['max_pressure']:
+            pressure = self.hardware['max_pressure']
+        else:
+          if pressure > 33: pressure = 33
+        self.send_command(tool.pressure(pressure))
+        print("pressure: %d" % pressure, file=self.log)
+
+        # on first connection acceleration is always set to 0
+        self.send_command(self.acceleration_cmd(0))
+
+      if speed is not None:
+        if speed < 1: speed = 1
+        if speed > 30: speed = 30
+        self.send_command(tool.speed(speed))
+        print("speed: %d" % speed, file=self.log)
+
+      # set cutter offset a first time (seems to always be 0mm x 0.05mm)
+      self.send_command(tool.cutter_offset(0, 0.05))
+
+      # lift tool between paths
+      self.send_command(tool.lift(sharpencorners))
+
+      if pen:
+        self.send_command(tool.sharpen_corners(0, 0))
+      else:
+        # start and end for sharpen corners is transmitted in tenth of a millimeter NOT in SUs
+        sharpencorners_start = int((sharpencorners_start + 0.05) * 10.0)
+        sharpencorners_end = int((sharpencorners_end + 0.05) * 10.0)
+        self.send_command(tool.sharpen_corners(sharpencorners_start, sharpencorners_end))
+
+      # set pressure a second time (don't know why, just reproducing)
+      if pressure is not None:
+        if pressure <  1: pressure = 1
+        if pressure > 33: pressure = 33
+        self.send_command(tool.pressure(pressure))
+        print("pressure: %d" % pressure, file=self.log)
+        self.send_command(self.acceleration_cmd(3))
+
+      # set cutter offset a second time (this time with blade specific parameters)
+      if pen:
+        self.send_command(tool.cutter_offset(0, 0.05))
+      else:
+        self.send_command(tool.cutter_offset(bladediameter, 0.05))
+    else:
+      if speed is not None:
+        if speed < 1: speed = 1
+        if speed > 10: speed = 10
+        if self.product_id() == PRODUCT_ID_SILHOUETTE_CAMEO3:
+          self.send_command(tool.speed(speed))
+        else:
+          self.send_command("!%d" % speed)
+        print("speed: %d" % speed, file=self.log)
+
+      if pressure is not None:
+        if pressure <  1: pressure = 1
+        if pressure > 33: pressure = 33
+        if self.product_id() == PRODUCT_ID_SILHOUETTE_CAMEO3:
+          self.send_command(tool.pressure(pressure))
+        else:
+          self.send_command("FX%d" % pressure)
+          # s.write(b"FX%d,0\x03" % pressure);       # oops, graphtecprint does it like this
+        print("pressure: %d" % pressure, file=self.log)
+
+      if self.product_id() == PRODUCT_ID_SILHOUETTE_CAMEO3:
+        if pen:
+          self.send_command(tool.cutter_offset(0, 0.05))
+
+      if self.leftaligned:
+        print("Loaded media is expected left-aligned.", file=self.log)
+      else:
+        print("Loaded media is expected right-aligned.", file=self.log)
+
+      # Lift plotter head at sharp corners
+      if self.product_id() == PRODUCT_ID_SILHOUETTE_CAMEO3:
+        self.send_command(tool.lift(sharpencorners))
+
+        if pen:
+          self.send_command(tool.sharpen_corners(0, 0))
+        else:
+          # TODO: shouldn't be this also SU? why * 10 ?
+          sharpencorners_start = int((sharpencorners_start + 0.05) * 10.0)
+          sharpencorners_end = int((sharpencorners_end + 0.05) * 10.0)
+          self.send_command(tool.sharpen_corners(sharpencorners_start, sharpencorners_end))
+
+      # robocut/Plotter.cpp:393 says:
+      # It is 0 for the pen, 18 for cutting. Default diameter of a blade is 0.9mm
+      # C possible stands for curvature. Not that any of the other letters make sense...
+      # C possible stands for circle.
+      # This value is the circle diameter which is executed on direction changes on corners to adjust the blade.
+      # Seems to be limited to 46 or 47. Values above does keep the last setting on the device.
+      if self.product_id() == PRODUCT_ID_SILHOUETTE_CAMEO3:
+        if not pen:
+          self.send_command([
+            tool.cutter_offset(0, 0.05),
+            tool.cutter_offset(bladediameter, 0.05)])
+      else:
+        if pen:
+          self.send_command("FC0")
+        else:
+          self.send_command("FC%d" % _mm_2_SU(bladediameter))
+
+    if self.product_id() in PRODUCT_LINE_CAMEO3_ON:
+      if autoblade and depth is not None:
+        if current_tool not in (None, SILHOUETTE_CAMEO4_TOOL_AUTOBLADE, SILHOUETTE_CAMEO4_TOOL_EMPTY):
+          print("Expected the tool to be an AutoBlade, found %s. Not setting depth." % (current_tool,), file=self.log)
+        elif toolholder != 1:
+          print("AutoBlade depth can only be set for tool holder 1, not %s" % (toolholder,), file=self.log)
+        else:
+          if depth < 0: depth = 0
+          if depth > 10: depth = 10
+          self.send_command(tool.depth(depth))
+          print("depth: %d" % depth, file=self.log)
+
+    self.enable_sw_clipping = sw_clipping
+    self.clip_fuzz = clip_fuzz
+
+    # if enabled, rollers three times forward and back.
+    # needs a pressure of 19 or more, else nothing will happen
+    if trackenhancing is not None and not skip_init:
+      if trackenhancing:
+        self.send_command("FY0")
+      else:
+        if self.product_id() in PRODUCT_LINE_CAMEO3_ON:
+          pass
+        else:
+          self.send_command("FY1")
+
+    #FNx, x = 0 seem to be some kind of reset, x = 1: plotter head moves to other
+    # side of media (boundary check?), but next cut run will stall
+    #TB50,x: x = 1 landscape mode, x = 0 portrait mode
+    if not skip_init:
+      if self.product_id() in PRODUCT_LINE_CAMEO3_ON:
+        pass
+      else:
+        if landscape is not None:
+          if landscape:
+            self.send_command(["FN0", "TB50,1"])
+          else:
+            self.send_command(["FN0", "TB50,0"])
+
+        # Don't lift plotter head between paths
+        self.send_command("FE0,0")
+
+  def find_bbox(self, cut):
+    """Find the bounding box of the cut, returns (xmin,ymin,xmax,ymax)"""
+    bb = {}
+    for path in cut:
+      for pt in path:
+        _bbox_extend(bb,pt[0],pt[1])
+    return bb
+
+  def flip_cut(self, cut):
+    """this returns a flipped copy of the cut about the y-axis,
+       keeping min and max values as they are."""
+    bb = self.find_bbox(cut)
+    new_cut = []
+    for path in cut:
+      new_path = []
+      for pt in path:
+        new_path.append((pt[0], bb['lly']+bb['ury']-pt[1]))
+      new_cut.append(new_path)
+    return new_cut
+
+  def mirror_cut(self, cut):
+    """this returns a mirrored copy of the cut about the x-axis,
+       keeping min and max values as they are."""
+    bb = self.find_bbox(cut)
+    new_cut = []
+    for path in cut:
+      new_path = []
+      for pt in path:
+        new_path.append((bb['llx']+bb['urx']-pt[0], pt[1]))
+      new_cut.append(new_path)
+    return new_cut
+
+  def acceleration_cmd(self, acceleration):
+    """ TJa """
+    return "TJ%d" % acceleration
+
+  def move_mm_cmd(self, mmy, mmx):
+    """ My,x """
+    return "M%d,%d" % (_mm_2_SU(mmy), _mm_2_SU(mmx))
+
+  def draw_mm_cmd(self, mmy, mmx):
+    """ Dy,x """
+    return "D%d,%d" % (_mm_2_SU(mmy), _mm_2_SU(mmx))
+
+  def upper_left_mm_cmd(self, mmy, mmx):
+    r""" \y,x """
+    return "\\%d,%d" % (_mm_2_SU(mmy), _mm_2_SU(mmx))
+
+  def lower_right_mm_cmd(self, mmy, mmx):
+    """ Zy,x """
+    return "Z%d,%d" % (_mm_2_SU(mmy), _mm_2_SU(mmx))
+
+  def automatic_regmark_test_mm_cmd(self, height, width, top, left):
+    """ TB123,h,w,t,l """
+    return "TB123,%d,%d,%d,%d" % (_mm_2_SU(height), _mm_2_SU(width), _mm_2_SU(top), _mm_2_SU(left))
+  
+  # Cameo 5 Alpha
+  def automatic_quad_regmark_test_mm_cmd(self, height, width, top, left):
+    """ TB124,h,w,t,l """
+    return "TB124,%d,%d,%d,%d" % (_mm_2_SU(height), _mm_2_SU(width), _mm_2_SU(top), _mm_2_SU(left))
+
+  def manual_regmark_mm_cmd(self, height, width):
+    """ TB23,h,w """
+    return "TB23,%d,%d" % (_mm_2_SU(height), _mm_2_SU(width))
+
+
+  def clip_point(self, x, y, bbox):
+    """
+        Clips coords x and y by the 'clip' element of bbox.
+        Returns the clipped x, clipped y, and a flag which is true if
+        no actual clipping took place.
+    """
+    inside = True
+    if 'clip' not in bbox:
+      return x, y, inside
+    if 'count' not in bbox['clip']:
+      bbox['clip']['count'] = 0
+    if bbox['clip']['llx'] - x > self.clip_fuzz:
+      x = bbox['clip']['llx']
+      inside = False
+    if x - bbox['clip']['urx'] > self.clip_fuzz:
+      x = bbox['clip']['urx']
+      inside = False
+    if bbox['clip']['ury'] - y > self.clip_fuzz:
+      y = bbox['clip']['ury']
+      inside = False
+    if y - bbox['clip']['lly'] > self.clip_fuzz:
+      y = bbox['clip']['lly']
+      inside = False
+    if not inside:
+      #print(f"Clipped point ({x},{y})", file=self.log)
+      bbox['clip']['count'] += 1
+    return x, y, inside
+
+
+  def plot_cmds(self, plist, bbox, x_off, y_off):
+    """
+        bbox coordinates are in mm
+        bbox *should* contain a proper { 'clip': {'llx': , 'lly': , 'urx': , 'ury': } }
+        otherwise a hardcoded flip width is used to make the coordinate system left aligned.
+        x_off, y_off are in mm, relative to the clip urx, ury.
+    """
+
+    # Change by Alexander Senger:
+    # Well, there seems to be a clash of different coordinate systems here:
+    # Cameo uses a system with the origin in the top-left corner, x-axis
+    # running from top to bottom and y-axis from left to right.
+    # Inkscape uses a system where the origin is also in the top-left corner
+    # but x-axis is running from left to right and y-axis from top to
+    # bottom.
+    # The transform between these two systems used so far was to set Cameo in
+    # landscape-mode ("FN0.TB50,1" in Cameo-speak) and flip the x-coordinates
+    # around the mean x-value (rotate by 90 degrees, mirror and shift x).
+    # My proposed change: just swap x and y in the data (mirror about main diagonal)
+    # This is easier and avoids utilizing landscape-mode.
+    # Why should we bother? Pure technical reason: At the beginning of each cutting run,
+    # Cameo makes a small "tick" in the margin of the media to align the blade.
+    # This gives a small offset which is automatically compensated for in
+    # portrait mode but not (correctly) in landscape mode.
+    # As a result we get varying offsets which can be really annoying if doing precision
+    # work.
+
+    # Change by Sven Fabricius:
+    # Update the code to use millimeters in all places to prevent mixing with device units.
+    # The conversion to SU (SilhouetteUnits) will be done in command create function.
+    # Removing all kinds of multiplying, dividing and rounding.
+
+    if bbox is None: bbox = {}
+    bbox['count'] = 0
+    if not 'only' in bbox: bbox['only'] = False
+    if 'clip' in bbox and 'urx' in bbox['clip']:
+      flipwidth=bbox['clip']['urx']
+    if 'clip' in bbox and 'llx' in bbox['clip']:
+      x_off += bbox['clip']['llx']
+    if 'clip' in bbox and 'ury' in bbox['clip']:
+      y_off += bbox['clip']['ury']
+
+    last_inside = True
+    plotcmds=[]
+    for path in plist:
+      if len(path) < 2: continue
+      x = path[0][0] + x_off
+      y = path[0][1] + y_off
+      _bbox_extend(bbox, x, y)
+      bbox['count'] += 1
+
+      x, y, last_inside = self.clip_point(x, y, bbox)
+
+      if bbox['only'] is False:
+        plotcmds.append(self.move_mm_cmd(y, x))
+
+      for j in range(1,len(path)):
+        x = path[j][0] + x_off
+        y = path[j][1] + y_off
+        _bbox_extend(bbox, x, y)
+        bbox['count'] += 1
+
+        x, y, inside = self.clip_point(x, y, bbox)
+
+        if bbox['only'] is False:
+          if not self.enable_sw_clipping or (inside and last_inside):
+            plotcmds.append(self.draw_mm_cmd(y, x))
+          else:
+            # // if outside the range just move
+            plotcmds.append(self.move_mm_cmd(y, x))
+        last_inside = inside
+    return plotcmds
+
+
+  def plot(self, mediawidth=210.0, mediaheight=297.0, margintop=None,
+           marginleft=None, pathlist=None, offset=None, bboxonly=False,
+           end_paper_offset=0, endposition='below', regmark=False, regsearch=False,
+           regwidth=180, reglength=230, regoriginx=15.0, regoriginy=20.0, quadregmarks=False, skip_init=False, skip_reset=False):
+    """plot sends the pathlist to the device (real or dummy) and computes the
+       bounding box of the pathlist, which is returned.
+
+       Each path in pathlist is rendered as a connected stroke (aka "pen_down"
+       mode). Movements between paths are not rendered (aka "pen_up" mode).
+
+       A path is a sequence of 2-tupel, all measured in mm.
+           The tool is lowered at the beginning and raised at the end of each path.
+       offset = (X_MM, Y_MM) can be specified, to easily move the design to the
+           desired position.  The top and left media margin is always added to the
+           origin. Default: margin only.
+       bboxonly:  True for drawing the bounding instead of the actual cut design;
+                  None for not moving at all (just return the bounding box).
+                  Default: False for normal cutting or drawing.
+       end_paper_offset: [mm] adds to the final move, if endposition is 'below'.
+                If the end_paper_offset is negative, the end position is within the drawing
+                (reverse movements are clipped at the home position)
+                It reverse over the last home position.
+       endposition: Default 'below': The media is moved to a position below the actual cut (so another
+                can be started without additional steps, also good for using the cross-cutter).
+                'start': The media is returned to the position where the cut started.
+       Example: The letter Y (20mm tall, 9mm wide) can be generated with
+                pathlist=[[(0,0),(4.5,10),(4.5,20)],[(9,0),(4.5,10)]]
+    """
+    bbox = { }
+    if margintop  is None and 'margin_top_mm'  in self.hardware: margintop  = self.hardware['margin_top_mm']
+    if marginleft is None and 'margin_left_mm' in self.hardware: marginleft = self.hardware['margin_left_mm']
+    if margintop  is None: margintop = 0
+    if marginleft is None: marginleft = 0
+
+    # if 'margin_top_mm' in s.hardware:
+    #   print("hardware margin_top_mm = %s" % (s.hardware['margin_top_mm']), file=s.log)
+    # if 'margin_left_mm' in s.hardware:
+    #   print("hardware margin_left_mm = %s" % (s.hardware['margin_left_mm']), file=s.log)
+
+    if self.leftaligned and 'width_mm' in self.hardware:
+      # marginleft += s.hardware['width_mm'] - mediawidth  ## FIXME: does not work.
+      mediawidth = self.hardware['width_mm']
+
+    print("mediabox: (%g,%g)-(%g,%g)" % (marginleft,margintop, mediawidth,mediaheight), file=self.log)
+
+    width  = mediawidth
+    height = mediaheight
+    top    = margintop
+    left   = marginleft
+    if width < left: width  = left
+    if height < top: height = top
+
+    x_off = left
+    y_off = top
+    if offset is None:
+      offset = (0,0)
+    else:
+      if type(offset) != type([]) and type(offset) != type(()):
+        offset = (offset, 0)
+    
+    if not 'quadregmarks' in self.hardware or self.hardware['quadregmarks'] == False:
+      quadregmarks = False
+
+    if regmark:
+      # after registration logically (0,0) is at regmark position
+      # compensate the offset of the regmark to the svg document origin.
+      #bb = s.find_bbox(pathlist)
+      #print("bb llx=%g ury=%g" % (bb['llx'], bb['ury']), file=s.log)
+      #regoriginx = bb['llx']
+      #regoriginy = bb['ury']
+      print("bb regoriginx=%g regoriginy=%g" % (regoriginx, regoriginy), file=self.log)
+      offset = (offset[0] - regoriginx, offset[1] - regoriginy)
+
+      # Limit the cutting area inside cutting marks
+      height = reglength
+      width = regwidth
+
+    if regmark and not skip_init:
+      self.send_command("TB50,0") #only with registration (it was TB50,1), landscape mode
+      self.send_command("TB99")
+      self.send_command("TB52,2")     #type of regmarks: 0='Original,SD', 2='Cameo,Portrait'
+      self.send_command("TB51,400")   # length of regmarks
+      self.send_command("TB53,10")    # width of regmarks
+      self.send_command("TB55,1")
+
+      if regsearch:
+        # automatic regmark test
+        # add a search range of 10mm
+        if quadregmarks:
+          self.send_command(self.automatic_quad_regmark_test_mm_cmd(reglength, regwidth, max(regoriginy - 10, 0), max(regoriginx - 10, 0)))
+        else:
+          self.send_command(self.automatic_regmark_test_mm_cmd(reglength, regwidth, max(regoriginy - 10, 0), max(regoriginx - 10, 0)))
+      else:
+        # manual regmark
+        self.send_command(self.manual_regmark_mm_cmd(reglength, regwidth))
+
+      #while True:
+      #  s.write("\1b\05") #request status
+      #  resp = s.read(timeout=1000)
+      #  if resp != "    1\x03":
+      #    break;
+
+      resp = self.read(timeout=40000) ## Allow 20s for reply...
+      if resp != b"    0\x03":
+        raise ValueError("Couldn't find registration marks. %s" % str(resp))
+
+      ## Looks like if the reg marks work it gets 3 messages back (if it fails it times out because it only gets the first message)
+      #resp = s.read(timeout=40000) ## Allow 20s for reply...
+      #if resp != "    0\x03":
+        #raise ValueError("Couldn't find registration marks. (2)(%s)" % str(resp))
+
+      #resp = s.read(timeout=40000) ## Allow 20s for reply...
+      #if resp != "    1\x03":
+        #raise ValueError("Couldn't find registration marks. (3)")
+
+
+    # // I think this is the feed command. Sometimes it is 5588 - maybe a maximum?
+    #s.write(b"FO%d\x03" % (height-top))
+
+
+    #FMx, x = 0/1: 1 leads to additional horizontal offset of 5 mm, why? Has other profound
+    # impact (will not cut in certain configuration if x=0). Seems dangerous. Not used
+    # in communication of Sil Studio with Cameo2.
+    #FEx,0 , x = 0 cutting of distinct paths in one go, x = 1 head is lifted at sharp angles
+    #\xmin, ymin Zxmax,ymax, designate cutting area
+
+    # needed only for the trackenhancing feature, defines the usable length, rollers three times forward and back.
+    # needs a pressure of 19 or more, else nothing will happen
+    #p = b"FU%d\x03" % (height)
+    #p = b"FU%d,%d\x03" % (height,width) # optional
+    #s.write(p)
+
+    if self.product_id() not in PRODUCT_LINE_CAMEO3_ON and not skip_init:
+      self.send_command([
+        self.upper_left_mm_cmd(0, 0),
+        self.lower_right_mm_cmd(height, width),
+        "L0",
+        "FE0,0",
+        "FF0,0,0"])
+
+    bbox['clip'] = {'urx':width, 'ury':top, 'llx':left, 'lly':height}
+    bbox['only'] = bboxonly
+    cmd_list = self.plot_cmds(pathlist,bbox,offset[0],offset[1])
+    print("Final bounding box and point counts: " + str(bbox), file=self.log)
+
+    if bboxonly == True:
+      # move the bounding box
+      cmd_list = [
+        self.move_mm_cmd(bbox['ury'], bbox['llx']),
+        self.draw_mm_cmd(bbox['ury'], bbox['urx']),
+        self.draw_mm_cmd(bbox['lly'], bbox['urx']),
+        self.draw_mm_cmd(bbox['lly'], bbox['llx']),
+        self.draw_mm_cmd(bbox['ury'], bbox['llx'])]
+
+    # potentially long command string needs extra care
+    self.safe_send_command(cmd_list)
+
+    # Silhouette Cameo2 does not start new job if not properly parked on left side
+    # Attention: This needs the media to not extend beyond the left stop
+    if not 'llx' in bbox: bbox['llx'] = 0  # survive empty pathlist
+    if not 'lly' in bbox: bbox['lly'] = 0
+    if not 'urx' in bbox: bbox['urx'] = 0
+    if not 'ury' in bbox: bbox['ury'] = 0
+    if endposition == 'start':
+      if self.product_id() in PRODUCT_LINE_CAMEO3_ON:
+        new_home = [
+          "L0",
+          self.upper_left_mm_cmd(0, 0),
+          self.move_mm_cmd(0, 0),
+          "J0",
+          "FN0",
+          "TB50,0"]
+      else:
+        new_home = "H"
+    else: #includes 'below'
+      new_home = [
+        self.move_mm_cmd(bbox['lly'] + end_paper_offset, 0),
+        "SO0"]
+    #new_home += b"FN0\x03TB50,0\x03"
+    if not skip_reset:
+      self.send_command(new_home)
+
+    return {
+        'bbox': bbox,
+        'unit' : 1,
+        'trailer': new_home
+      }
+
+
+  def move_origin(self, feed_mm):
+    self.wait_for_ready()
+    self.send_command([
+      self.move_mm_cmd(feed_mm, 0),
+      "SO0",
+      "FN0"])
+    self.wait_for_ready()
+
+  def load_dumpfile(self,file):
+    """ s is unused
+    """
+    data1234=None
+    for line in open(file,'r').readlines():
+      if re.match(r'\s*\[', line):
+        exec('data1234='+line)
+        break
+      elif re.match(r'\s*<\s*svg', line):
+        print(line)
+        print("Error: xml/svg file. Please load into inkscape. Use extensions -> export -> sendto silhouette, [x] dump to file")
+        return None
+      else:
+        print(line,end='')
+    return data1234
+
+  def close(self):
+    # __del__ can run after a failed __init__, before these attributes
+    # exist, which turns the real error into a confusing AttributeError.
+    if getattr(self, 'commands', None):
+      self.commands.close()
+      self.commands = None
+    if getattr(self, 'connection', None):
+      self.connection.close()
+      self.connection = None

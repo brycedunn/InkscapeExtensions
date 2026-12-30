@@ -1,0 +1,839 @@
+--- a/silhouette/Bluetooth.py
++++ b/silhouette/Bluetooth.py
+@@ -1,18 +1,61 @@
+-import asyncio
++import os
+ import random
+ import subprocess
+ import sys
+ import time
+ import socket
++from pathlib import Path
+ 
+ from silhouette import BluetoothScan
+ from silhouette.DeviceConstants import *
+ from silhouette.connection import SilhouetteCameoConnection
+ 
++
++def _log_dir():
++    """Writable directory for ble_serial diagnostics.
++
++    Mirrors BluetoothScan.config_path(): the extensions folder lives under
++    Program Files and is not writable without admin rights.
++    """
++    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CONFIG_HOME")
++    d = Path(base) / "inkscape-silhouette" if base else Path.home() / ".inkscape-silhouette"
++    try:
++        d.mkdir(parents=True, exist_ok=True)
++    except OSError:
++        return None
++    return d
++
+ MAX_RETRY_LIMIT = 5
+ 
+ PORT_RANGE = range(2000, 20000)
+ 
++# ble_serial defaults to 20-byte GATT writes. Combined with
++# --write-with-response (which the Silhouette requires, because its write
++# characteristic exposes 'write' rather than 'write-without-response'), a
++# 1024-byte command chunk becomes ~52 sequential acknowledged round trips,
++# i.e. 5-20 seconds on Windows. Any status query issued afterwards queues
++# behind all of it and times out. A larger chunk size cuts that to a
++# handful of writes. Step down to 185 or 100 if the negotiated ATT MTU
++# cannot carry 244 and writes start failing.
++BLE_MTU = "244"
++
++# BLE connect/discover timeout in seconds, passed to ble_serial's -t.
++# Upstream default is 5.0; 1.0 is too tight to reliably discover the
++# plotter before connecting.
++BLE_CONNECT_TIMEOUT = "5"
++
++# Every response the plotter sends is terminated with ETX (0x03).
++CMD_ETX = b"\x03"
++
++# ble_serial needs a moment to scan, connect and open its TCP server.
++BLE_SERIAL_STARTUP_TIMEOUT = 20.0
++BLE_SERIAL_CONNECT_POLL = 0.25
++
++# A single BLE notification can stall for a few hundred ms while the
++# plotter is busy stepping motors. Rather than aborting the whole job on
++# one late packet, extend the wait this many times before giving up.
++READ_RETRIES = 3
++
+ 
+ class SilhouetteBleSerialConnection(SilhouetteCameoConnection):
+     """
+@@ -47,19 +90,29 @@
+         self.sock = None
+         self.port = None
+         self.ble_serial_proc = None
++        self.ble_data_log = None
++        self.ble_console_log = None
++        self._console_file = None
++        self.device_id = device_id
+         self._attempt_connect(device_id)
+         # TODO autodetect based on GATT attributes
+         self.hardware = force_hardware
+         self.progress_cb = progress_cb
+-        
+ 
+-    def _attempt_connect(self, device_id, max_retries=1):
++    # ------------------------------------------------------------------
++    # connection management
++    # ------------------------------------------------------------------
++
++    def _attempt_connect(self, device_id, max_retries=3):
+         """Run ble_serial on a random TCP port and connect"""
+         if not device_id:
+             device_id = BluetoothScan.interactive_scan()
+         if not device_id:
+             raise IndexError("No device was selected")
+-        for attempt in range(0, max_retries):
++        self.device_id = device_id
++
++        last_error = None
++        for attempt in range(1, max_retries + 1):
+             port = random.choice(PORT_RANGE)
+             ble_serial_args = [
+                 sys.executable,
+@@ -73,35 +126,189 @@
+                 SILHOUETTE_BLE_UART_WRITE_UUID,
+                 "--expose-tcp-port",
+                 str(port),
++                # Required: the Silhouette write characteristic advertises
++                # 'write', not 'write-without-response'. Dropping this flag
++                # makes ble_serial search for the wrong property and abort
++                # with "No characteristic with ['write-without-response']".
+                 "--write-with-response",
++                "-m",
++                BLE_MTU,
+                 "-d",
+                 device_id,
+                 "-t",
+-                "1"
++                BLE_CONNECT_TIMEOUT,
+             ]
+-            print(f"opening ble_serial: {ble_serial_args}", file=self.log, flush=True)
+ 
+-            self.ble_serial_proc = subprocess.Popen(ble_serial_args)
+-            time.sleep(6.0)
+-            print(f"checking ble_serial status", file=self.log)
+-            self.ble_serial_proc.poll()
+-            if self.ble_serial_proc.returncode is not None:
++            # ble_serial's own diagnostics are the only record of *why* the
++            # BLE link went away. Without capturing them, a mid-plot
++            # disconnect surfaces only as WinError 10054 on our end.
++            logdir = _log_dir()
++            if logdir:
++                self.ble_data_log = logdir / "ble_data.log"
++                self.ble_console_log = logdir / "ble_console.log"
++                ble_serial_args += ["-v", "-l", str(self.ble_data_log)]
++                console = open(self.ble_console_log, "w", buffering=1)
++            else:
++                self.ble_data_log = None
++                self.ble_console_log = None
++                console = None
++
++            print(
++                f"opening ble_serial (attempt {attempt}/{max_retries}): "
++                f"{ble_serial_args}",
++                file=self.log,
++                flush=True,
++            )
++            if self.ble_console_log:
++                print(f"ble_serial console log: {self.ble_console_log}",
++                      file=self.log, flush=True)
++
++            self._console_file = console
++            self.ble_serial_proc = subprocess.Popen(
++                ble_serial_args,
++                stdout=console if console else subprocess.DEVNULL,
++                stderr=subprocess.STDOUT if console else subprocess.DEVNULL,
++            )
++
++            # Poll for the TCP server instead of sleeping a fixed 6 seconds.
++            # A slow BLE connect used to look like a hard failure; a fast one
++            # used to cost 6 wasted seconds.
++            deadline = time.monotonic() + BLE_SERIAL_STARTUP_TIMEOUT
++            connected = False
++            while time.monotonic() < deadline:
++                if self.ble_serial_proc.poll() is not None:
++                    last_error = Exception(
++                        f"ble_serial exited with code "
++                        f"{self.ble_serial_proc.returncode} before accepting "
++                        f"a connection on port {port}"
++                    )
++                    break
++                try:
++                    sock = socket.socket()
++                    sock.settimeout(10.0)
++                    sock.connect(("localhost", port))
++                except OSError as e:
++                    last_error = e
++                    try:
++                        sock.close()
++                    except OSError:
++                        pass
++                    time.sleep(BLE_SERIAL_CONNECT_POLL)
++                    continue
++
++                # Loopback TCP + Nagle + delayed ACK adds tens of ms to every
++                # 2-byte ENQ/status round trip, which matters a lot when
++                # wait_for_ready() polls at 20 Hz. Turn Nagle off.
++                try:
++                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++                except OSError:
++                    pass
++
++                self.sock = sock
++                self.port = port
++                connected = True
+                 print(
+-                    f"failed to connect on port {port} "
+-                    f"to ble_serial pid {self.ble_serial_proc.pid}",
++                    f"connected to ble_serial TCP server on port {port}",
+                     file=self.log,
++                    flush=True,
+                 )
+-                self.ble_serial_proc = None
+-            else:
+-                print(f"connecting to ble_serial TCP server on {port}", file=self.log)
+-                self.sock = socket.socket()
+-                self.sock.settimeout(10.0)
+-                self.sock.connect(("localhost", port))
+-                self.port = port
+-                print("successfully connected")
+                 break
++
++            if connected:
++                return
++
++            self._kill_proc()
++
++        raise Exception(
++            f"Failed to connect with ble_serial after {max_retries} attempts"
++        ) from last_error
++
++    def _kill_proc(self):
+         if self.ble_serial_proc is None:
+-            raise Exception("Failed to connect with ble_serial after 10 attempts")
++            return
++        try:
++            self.ble_serial_proc.terminate()
++            try:
++                self.ble_serial_proc.wait(timeout=3)
++            except subprocess.TimeoutExpired:
++                self.ble_serial_proc.kill()
++                self.ble_serial_proc.wait(timeout=3)
++        except OSError:
++            pass
++        finally:
++            self.ble_serial_proc = None
++
++    def _proc_alive(self):
++        return (
++            self.ble_serial_proc is not None
++            and self.ble_serial_proc.poll() is None
++        )
++
++    def _link_diagnosis(self):
++        """Explain, as far as we can tell, why the link went away.
++
++        A socket error on our end is a symptom; the cause is in
++        ble_serial's console output. Surface it in the exception rather
++        than making the user go hunting for a log file.
++        """
++        parts = []
++        if self.ble_serial_proc is None:
++            parts.append("ble_serial was not running")
++        else:
++            rc = self.ble_serial_proc.poll()
++            if rc is None:
++                parts.append(
++                    "ble_serial is still running, so the TCP server closed "
++                    "the connection without exiting"
++                )
++            else:
++                parts.append(f"ble_serial exited with code {rc}")
++
++        # Flush our handle so the tail below sees everything written.
++        try:
++            if getattr(self, "_console_file", None):
++                self._console_file.flush()
++        except (OSError, ValueError):
++            pass
++
++        log = getattr(self, "ble_console_log", None)
++        if log:
++            try:
++                lines = [
++                    ln.rstrip()
++                    for ln in log.read_text(errors="replace").splitlines()
++                    if ln.strip()
++                ]
++                interesting = [
++                    ln for ln in lines
++                    if any(k in ln for k in
++                           ("ERROR", "WARNING", "disconnect", "Disconnect",
++                            "Traceback", "Exception", "Shutdown"))
++                ]
++                tail = (interesting or lines)[-6:]
++                if tail:
++                    parts.append("ble_serial said:\n    " + "\n    ".join(tail))
++                parts.append(f"(full log: {log})")
++            except OSError:
++                pass
++        return "; ".join(parts)
++
++    def _reconnect(self):
++        """Tear down a dead ble_serial helper and start a fresh one.
++
++        Only safe to call when the link is already gone. The plotter's
++        command parser state is not recoverable across a BLE disconnect, so
++        this rescues a failed *connection*, not a partially sent plot.
++        """
++        print("ble_serial link lost, reconnecting", file=self.log, flush=True)
++        try:
++            if self.sock:
++                self.sock.close()
++        except OSError:
++            pass
++        self.sock = None
++        self._kill_proc()
++        self._attempt_connect(self.device_id)
+ 
+     def close(self):
+         try:
+@@ -109,27 +316,110 @@
+                 self.sock.close()
+                 self.sock = None
+         finally:
+-            if self.ble_serial_proc:
+-                self.ble_serial_proc.kill()
+-                self.ble_serial_proc = None
++            self._kill_proc()
++            f = getattr(self, "_console_file", None)
++            if f:
++                try:
++                    f.close()
++                except (OSError, ValueError):
++                    pass
++                self._console_file = None
++
++    # ------------------------------------------------------------------
++    # I/O
++    # ------------------------------------------------------------------
+ 
++    def _recv_once(self, size, timeout_s):
++        self.sock.settimeout(max(timeout_s, 0.001))
++        return self.sock.recv(size)
+ 
+-    def read(self, size=64, timeout=5000):
++    def read(self, size=64, timeout=5000, retries=READ_RETRIES, until_etx=True):
++        """Read a response from the plotter.
++
++        `timeout` is in ms and is the budget for a *single* recv attempt;
++        a late (as opposed to lost) response gets up to `retries` further
++        attempts before we give up. With `until_etx`, short reads are
++        accumulated until the 0x03 terminator arrives, so a response split
++        across two BLE notifications is not mistaken for a malformed one.
++        """
+         if not self.sock:
+-            raise Exception("Not connected to ble_serial server")
+-        self.sock.settimeout(timeout / 1000.0)
+-        return self.sock.recv(size)
++            raise ConnectionError("Not connected to ble_serial server")
++
++        per_attempt = timeout / 1000.0
++        deadline = time.monotonic() + per_attempt * (retries + 1)
++        buf = b""
++        attempt = 0
++
++        while True:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                break
++            try:
++                chunk = self._recv_once(
++                    max(size - len(buf), 1), min(per_attempt, remaining)
++                )
++            except TimeoutError:
++                # socket.timeout is an alias of TimeoutError on py3.10+.
++                if not self._proc_alive():
++                    raise ConnectionError(
++                        "ble_serial helper process died while waiting for a "
++                        "response from the plotter"
++                    )
++                attempt += 1
++                if attempt > retries:
++                    break
++                print(
++                    f"read timed out after {per_attempt:.1f}s, "
++                    f"retry {attempt}/{retries}",
++                    file=self.log,
++                    flush=True,
++                )
++                continue
++            except OSError as e:
++                raise ConnectionError(
++                    f"ble_serial socket error while reading: {e}. "
++                    f"{self._link_diagnosis()}"
++                ) from e
++
++            if chunk == b"":
++                # Orderly close from ble_serial: the BLE link is gone.
++                raise ConnectionError(
++                    "ble_serial closed the connection (BLE link dropped)"
++                )
++
++            buf += chunk
++            attempt = 0
++            if not until_etx or CMD_ETX in buf or len(buf) >= size:
++                return buf
++
++        if buf:
++            # Partial response: hand it back rather than losing it. The
++            # caller's own framing check will complain if it matters.
++            return buf
++        raise TimeoutError(
++            f"no response from plotter after {retries + 1} attempts "
++            f"of {per_attempt:.1f}s"
++        )
+ 
+     def write(self, data, is_query=False, timeout=10000):
+         if isinstance(data, str):
+             data = data.encode("utf-8")
+         if not self.sock:
+-            raise Exception("Not connected to ble_serial server")
++            raise ConnectionError("Not connected to ble_serial server")
++        if not self._proc_alive():
++            raise ConnectionError("ble_serial helper process is not running")
++
++        # Poll the inbound buffer for stray diagnostics. This one must not
++        # retry or wait for ETX -- finding nothing is the normal case.
+         try:
+-            resp = self.read(timeout=10)  # poll the inbound buffer
++            resp = self.read(timeout=10, retries=0, until_etx=False)
+             if resp:
+-                print("response before write('%s'): '%s'" % (data, resp), file=sys.stderr)
+-        except socket.timeout:
++                print(
++                    "response before write('%s'): '%s'" % (data, resp),
++                    file=self.log,
++                    flush=True,
++                )
++        except TimeoutError:
+             pass
+ 
+         self.sock.settimeout(timeout / 1000.0)
+@@ -146,14 +436,29 @@
+             try:
+                 chunk = data[sent_total : sent_total + chunk_size]
+                 sent = self.sock.send(chunk)
+-                sent_total = +sent
+-                self.progress_cb(sent_total, len(data), "")
+-            except socket.timeout as e:
+-                print("socket write timed out, waiting 1 sec and retrying",file=self.log)
++                sent_total += sent
++                if self.progress_cb:
++                    self.progress_cb(sent_total, len(data), "")
++            except TimeoutError as e:
++                if not self._proc_alive():
++                    raise ConnectionError(
++                        "ble_serial helper process died mid-write"
++                    ) from e
++                print(
++                    "socket write timed out, waiting 1 sec and retrying",
++                    file=self.log,
++                    flush=True,
++                )
+                 time.sleep(1)
+                 retries += 1
+                 last_exc = e
+                 continue
++            except OSError as e:
++                raise ConnectionError(
++                    f"ble_serial socket error during write: {e}. "
++                    f"{self._link_diagnosis()}"
++                ) from e
++
+             if sent == 0:
+                 time.sleep(1)
+                 retries += 1
+@@ -161,4 +466,3 @@
+             else:
+                 retries = 0
+                 last_exc = None
+-
+--- a/silhouette/BluetoothScan.py
++++ b/silhouette/BluetoothScan.py
+@@ -1,4 +1,6 @@
+ import asyncio
++import concurrent.futures
++import os
+ from pathlib import Path
+ 
+ from ble_serial.scan import main as scanner
+@@ -10,6 +12,21 @@
+ app = wx.App(0)
+ 
+ 
++def config_path():
++    # The extensions folder lives under Program Files and is not writable
++    # without admin rights, so keep the cache in the user's profile.
++    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CONFIG_HOME")
++    if base:
++        d = Path(base)/"inkscape-silhouette"
++    else:
++        d = Path.home()/".inkscape-silhouette"
++    try:
++        d.mkdir(parents=True, exist_ok=True)
++    except OSError:
++        return None
++    return d/"last_plotter_used.cfg"
++
++
+ async def scan_devices():
+     devices = await scanner.scan(adapter, scan_duration, None)
+     return {
+@@ -18,15 +35,35 @@
+     }
+ 
+ 
++def run_scan():
++    # wx.App puts the main thread into a single-threaded apartment (STA),
++    # which stops bleak's WinRT callbacks from ever completing. A fresh
++    # worker thread has no apartment yet, so bleak initializes it as MTA.
++    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
++        return pool.submit(lambda: asyncio.run(scan_devices())).result()
++
++
+ def load_last_used_id():
+-    f = Path(__file__).parent/"last_plotter_used.cfg"
+-    if not f.exists():
++    f = config_path()
++    if f is None or not f.exists():
+         return None
+-    return f.read_text()
++    try:
++        return f.read_text().strip() or None
++    except OSError:
++        return None
++
+ 
+ def save_last_used_id(device_id):
+-    f = Path(__file__).parent/"last_plotter_used.cfg"
+-    return f.write_text(device_id)
++    f = config_path()
++    if f is None:
++        return None
++    try:
++        return f.write_text(device_id)
++    except OSError:
++        # Not being able to remember the choice is not fatal; the user
++        # will just be asked to pick the plotter again next time.
++        return None
++
+ 
+ def ask_for_scan(reason: str):
+     dlg = wx.MessageDialog(
+@@ -37,7 +74,6 @@
+     )
+     result = dlg.ShowModal() == wx.ID_YES
+     dlg.Destroy()
+-    app.MainLoop()
+     return result
+ 
+ 
+@@ -50,9 +86,11 @@
+         choices=choices,
+     )
+     result = dialog.ShowModal()
+-    if result == wx.CANCEL:
++    if result == wx.ID_CANCEL:
++        dialog.Destroy()
+         return None
+     selected = dialog.GetStringSelection()
++    dialog.Destroy()
+     for dev_id, str_value in devices.items():
+         if str_value == selected:
+             return dev_id
+@@ -63,7 +101,7 @@
+     device_id = load_last_used_id()
+     reason = None
+     if device_id:
+-        devices = asyncio.run(scan_devices())
++        devices = run_scan()
+         if device_id not in devices:
+             reason = "Last used device was not found."
+             device_id = None
+@@ -72,7 +110,7 @@
+     else:
+         reason = "There is no saved plotter."
+     if not device_id and ask_for_scan(reason):
+-        devices = asyncio.run(scan_devices())
++        devices = run_scan()
+         selected = select_device(devices)
+         if selected:
+             save_last_used_id(selected)
+--- a/silhouette/DeviceConstants.py
++++ b/silhouette/DeviceConstants.py
+@@ -46,6 +46,8 @@
+ 
+ #  robocut/Plotter.h:53 ff
+ VENDOR_ID_GRAPHTEC = 0x0b4d
++# The Cameo 5 Alpha does NOT use the Graphtec vendor id.
++VENDOR_ID_CAMEO5ALPHA = 0x3844
+ PRODUCT_ID_CC200_20 = 0x110a
+ PRODUCT_ID_CC300_20 = 0x111a
+ PRODUCT_ID_SILHOUETTE_SD_1 = 0x111c
+@@ -58,6 +60,10 @@
+ PRODUCT_ID_SILHOUETTE_CAMEO4PRO = 0x1139
+ PRODUCT_ID_SILHOUETTE_CAMEO5 =  0x1140
+ PRODUCT_ID_SILHOUETTE_CAMEO5PLUS =  0x1141
++# Alpha product ids are low numbers because they live under a different
++# vendor id; they do not collide with the 0x11xx Graphtec ids above.
++PRODUCT_ID_SILHOUETTE_CAMEO5ALPHA = 0x0001
++PRODUCT_ID_SILHOUETTE_CAMEO5ALPHA_PLUS = 0x0002
+ PRODUCT_ID_SILHOUETTE_PORTRAIT = 0x1123
+ PRODUCT_ID_SILHOUETTE_PORTRAIT2 = 0x1132
+ PRODUCT_ID_SILHOUETTE_PORTRAIT3 = 0x113a
+@@ -68,6 +74,12 @@
+   PRODUCT_ID_SILHOUETTE_CAMEO4PRO,
+   PRODUCT_ID_SILHOUETTE_CAMEO5,  #Given the similarities between Cameo 4 and Cameo 5, I added Cameo 5 to this list
+   PRODUCT_ID_SILHOUETTE_CAMEO5PLUS,  #Given the similarities between Cameo 4 and Cameo 5, I added Cameo 5 to this list
++  # Membership here is what enables the Cameo4-style setup path: tool
++  # select, FX pressure, acceleration, cutter offset, and the
++  # 'max_pressure' clamp. Without it the Alpha silently falls back to the
++  # pre-Cameo3 command set and pressure caps at 33 instead of 40.
++  PRODUCT_ID_SILHOUETTE_CAMEO5ALPHA,
++  PRODUCT_ID_SILHOUETTE_CAMEO5ALPHA_PLUS,
+   PRODUCT_ID_SILHOUETTE_PORTRAIT3,
+ ]
+ 
+@@ -156,6 +168,13 @@
+    { 'vendor_id': VENDOR_ID_GRAPHTEC, 'product_id': PRODUCT_ID_SILHOUETTE_CAMEO5PLUS, 'name': 'Silhouette_Cameo5_Plus',
+    # Took these settings from Cameo 4 Plus, haven't noticed any performance issues.
+    'width_mm':  372, 'length_mm': 3000, 'margin_left_mm': 0.0, 'margin_top_mm': 0.0, 'regmark': True },
++   { 'vendor_id': VENDOR_ID_CAMEO5ALPHA, 'product_id': PRODUCT_ID_SILHOUETTE_CAMEO5ALPHA, 'name': 'Silhouette_Cameo5_Alpha',
++   # Took these settings from Cameo 4, haven't noticed any performance issues.
++   #added extra margin space to experiment with the software cross-cutting feature
++   'width_mm':  330.2, 'length_mm': 3000, 'margin_left_mm':-6.0, 'margin_top_mm':0.0, 'regmark': True, 'quadregmarks': True, 'max_pressure': 40 },
++   { 'vendor_id': VENDOR_ID_CAMEO5ALPHA, 'product_id': PRODUCT_ID_SILHOUETTE_CAMEO5ALPHA_PLUS, 'name': 'Silhouette_Cameo5_Alpha_Plus',
++   # Width matches Cameo 5 Plus (372mm / ~14.6in). Verify margin_left_mm on hardware.
++   'width_mm':  372, 'length_mm': 3000, 'margin_left_mm':-6.0, 'margin_top_mm':0.0, 'regmark': True, 'quadregmarks': True, 'max_pressure': 40 },
+  { 'vendor_id': VENDOR_ID_GRAPHTEC, 'product_id': PRODUCT_ID_CC200_20, 'name': 'Craft_Robo_CC200-20',
+    'width_mm':  200, 'length_mm': 1000, 'regmark': True },
+  { 'vendor_id': VENDOR_ID_GRAPHTEC, 'product_id': PRODUCT_ID_CC300_20, 'name': 'Craft_Robo_CC300-20' },
+--- a/silhouette/Graphtec.py
++++ b/silhouette/Graphtec.py
+@@ -191,6 +191,21 @@
+     self.progress_cb = progress_cb
+     self.margins_printed = None
+ 
++    self.connection_type = connection_type
++    # How often to poll the device for 'ready' while streaming a plot.
++    # USB round trips are sub-millisecond, so polling at 20Hz is free.
++    # A BLE round trip costs one connection interval (typically 30-100ms)
++    # in each direction, so 20Hz saturates the link with ENQ traffic and
++    # starves the actual plot data. See _wait_poll_ceiling for the backoff.
++    self.poll_interval = 0.25 if connection_type == "ble" else 0.05
++
++    # How much data safe_write hands to the transport before pausing for a
++    # status query. On USB the write is synchronous, so a large chunk is
++    # free. Over a queued transport the following ENQ waits behind every
++    # undelivered byte of this chunk, so a smaller chunk means the device
++    # can answer sooner and the wait stays observable rather than silent.
++    self.write_chunk_size = 512 if connection_type == "ble" else 1024
++
+     if self.dry_run:
+       self.connection = DummyPlotter()
+     elif connection_type == "usb":
+@@ -255,15 +270,24 @@
+     data = to_bytes(data)
+ 
+     # Silhouette Studio uses packet size of maximal 3k, 1k is default
+-    safemaxchunksz = 1024
++    safemaxchunksz = self.write_chunk_size
+     so = 0
+     while so < len(data):
+       safechunksz = min(safemaxchunksz, len(data)-so)
+       candidate = data[so:so+safechunksz]
+       # strip string candidate of unfinished command at its end
+-      safechunk = candidate[0:(candidate.rfind(CMD_ETX) + 1)]
++      cut = candidate.rfind(CMD_ETX) + 1
++      if cut == 0:
++        # No command boundary within the chunk: a single command is longer
++        # than safemaxchunksz. Extend to the next boundary in the full data
++        # rather than sending an empty chunk forever.
++        nxt = data.find(CMD_ETX, so)
++        if nxt < 0:
++          raise ValueError('safe_write: data has no ETX terminator')
++        cut = nxt - so + 1
++      safechunk = candidate[0:cut] if cut <= len(candidate) else data[so:so+cut]
+       self.write(data = safechunk, is_query = False)
+-      self.wait_for_ready(timeout=120, poll_interval=0.05)
++      self.wait_for_ready(timeout=120, poll_interval=self.poll_interval)
+       so += len(safechunk)
+ 
+   def send_command(self, cmd, is_query = False, timeout=10000):
+@@ -303,18 +327,27 @@
+       pass
+     return None
+ 
+-  def status(self):
++  def status(self, timeout=5000):
+     """Query the device status. This can return one of the three strings
+-       'ready', 'moving', 'unloaded' or a raw (unknown) byte sequence."""
++       'ready', 'moving', 'unloaded' or a raw (unknown) byte sequence.
++
++       Raises TimeoutError or ConnectionError if the transport could not
++       deliver a reply; callers that poll should treat those as transient
++       (see wait_for_ready) rather than fatal."""
+ 
+     # Status request.
+     self.send_escape(CMD_ENQ, is_query=True)
+     resp = b"None\x03"
+     try:
+-      resp = self.read(timeout=5000)
++      resp = self.read(timeout=timeout)
+     except usb.core.USBError as e:
+       print("usb.core.USBError:", e, file=self.log)
+       pass
++    if not resp:
++      # b'' from a stream transport means the peer hung up; None comes from
++      # the dummy plotter. Neither is a status, and neither should be
++      # indexed into.
++      raise ConnectionError('no status response from device')
+     if resp[-1] != CMD_ETX[0]:
+       raise ValueError('status response not terminated with 0x03: %s' % (resp[-1]))
+     return RESP_DECODING.get(bytes(resp[:-1]), bytes(resp[:-1]))
+@@ -335,26 +368,101 @@
+       pass
+     return 'none'
+ 
+-  def wait_for_ready(self, timeout=30, poll_interval=2.0, verbose=False):
++  # Cap for the adaptive poll backoff, and how many consecutive failed
++  # status queries to absorb before declaring the link dead.
++  POLL_CEILING = 1.0
++  POLL_BACKOFF = 1.5
++
++  def _poll_status(self, timeout=5000):
++    """status() for the polling loop.
++
++       Returns None if the device did not answer in time. On a stream
++       transport that is NOT evidence of a broken link: writes are queued
++       asynchronously, so a status query can sit behind a kilobyte of
++       undelivered plot data while the device chews through it. Silence
++       means 'still busy', and the caller's wall-clock deadline is what
++       decides when to give up.
++
++       A genuine ConnectionError (helper process gone, socket closed by
++       peer) is NOT caught here and propagates immediately."""
++    try:
++      return self.status(timeout=timeout)
++    except TimeoutError as e:
++      print("status query timed out, device still busy: %s" % e, file=self.log)
++      return None
++
++  def wait_for_ready(self, timeout=30, poll_interval=None, verbose=False):
++    """Poll the device until it reports 'ready', or until timeout seconds
++       of wall clock have elapsed.
++
++       poll_interval is the *initial* interval; it backs off geometrically
++       up to POLL_CEILING so that a long cut does not flood a slow
++       transport with ENQ queries.
++
++       A query that goes unanswered is treated as 'device still busy', not
++       as a failure: on a queued transport the status request waits behind
++       whatever plot data has not been delivered yet, so silence is the
++       expected behaviour during a long cut. Only the wall-clock deadline
++       ends the wait, or a hard ConnectionError raised from underneath."""
+     # get_version() is likely to timeout here...
+     # if verbose: print("device version: '%s'" % s.get_version(), file=sys.stderr)
+-    state = self.status()
++    if poll_interval is None:
++      poll_interval = self.poll_interval
++
++    state = self._poll_status()
++    if state is None:
++      # The very first query after a write is the most likely to go
++      # unanswered, because the device is still chewing on the chunk we
++      # just sent. Assume busy and let the loop below wait it out.
++      state = 'moving'
+     if self.dry_run:
+       # not actually sending commands, so don't really care about being ready
+       return state
+-    npolls = int(timeout/poll_interval)
+-    for i in range(1, npolls):
+-      if (state == 'ready'): break
+-      if (state == 'None'):
++
++    # A wall-clock deadline, not a poll count: time spent inside status()
++    # is not free on every transport, and on BLE it dominates.
++    deadline = time.monotonic() + timeout
++    interval = poll_interval
++    silent = 0
++    i = 0
++
++    while state != 'ready':
++      if state in ('None', b'None'):
+         raise NotImplementedError("Waiting for ready but no device exists.")
+-      if verbose: print(" %d/%d: status=%s\r" % (i, npolls, state), end='', file=sys.stderr)
+-      if verbose == False:
++      if time.monotonic() >= deadline:
++        raise TimeoutError(
++          "device did not become ready within %gs (last known state: %s, "
++          "%d unanswered status queries)" % (timeout, state, silent))
++
++      i += 1
++      remaining = max(deadline - time.monotonic(), 0.0)
++      if verbose:
++        print(" %d: status=%s (%.0fs left)\r" % (i, state, remaining),
++              end='', file=sys.stderr)
++      else:
+         if state == 'unloaded':
+-          print(" %d/%d: please load media ...\r" % (i, npolls), end='', file=sys.stderr)
+-        elif i > npolls/3:
+-          print(" %d/%d: status=%s\r" % (i, npolls, state), end='', file=sys.stderr)
+-      time.sleep(poll_interval)
+-      state = self.status()
++          print(" %d: please load media ...\r" % i, end='', file=sys.stderr)
++        elif remaining < timeout * 2 / 3:
++          print(" %d: status=%s\r" % (i, state), end='', file=sys.stderr)
++
++      time.sleep(min(interval, remaining))
++      interval = min(interval * self.POLL_BACKOFF, self.POLL_CEILING)
++
++      new_state = self._poll_status()
++      if new_state is None:
++        # No answer yet. Keep the previous state, back off harder so we
++        # are not adding queries to a transport that is already backed up,
++        # and let the deadline decide.
++        silent += 1
++        interval = min(interval * self.POLL_BACKOFF, self.POLL_CEILING)
++        continue
++
++      if silent:
++        print(" (device answered after %d silent queries)" % silent,
++              file=self.log)
++        silent = 0
++      state = new_state
++
+     if verbose: print("",file=sys.stderr)
+     return state
+ 
+@@ -1086,8 +1194,11 @@
+     return data1234
+ 
+   def close(self):
+-    if self.commands:
++    # __del__ can run after a failed __init__, before these attributes
++    # exist, which turns the real error into a confusing AttributeError.
++    if getattr(self, 'commands', None):
+       self.commands.close()
+-    if self.connection:
++      self.commands = None
++    if getattr(self, 'connection', None):
+       self.connection.close()
+       self.connection = None

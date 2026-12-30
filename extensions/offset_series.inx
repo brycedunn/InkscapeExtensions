@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<inkscape-extension xmlns="http://www.inkscape.org/namespace/inkscape/extension">
+    <name>Offset Series</name>
+    <id>org.inkscape-extensions.generate.offset_series</id>
+
+    <param name="tab" type="notebook">
+
+        <page name="geometry" gui-text="Geometry">
+            <param name="count" type="int" min="1" max="500"
+                   gui-text="Number of copies:"
+                   gui-description="How many offset copies to generate (per direction).">5</param>
+
+            <param name="step" type="float" min="0.0001" max="10000" precision="4"
+                   gui-text="Step distance:"
+                   gui-description="Spacing between successive offsets. Copy n sits at n x step.">2.0</param>
+
+            <param name="unit" type="optiongroup" appearance="combo" gui-text="Unit:">
+                <option value="mm">mm</option>
+                <option value="cm">cm</option>
+                <option value="in">in</option>
+                <option value="pt">pt</option>
+                <option value="px">px</option>
+            </param>
+
+            <param name="direction" type="optiongroup" appearance="combo" gui-text="Direction:">
+                <option value="inward">Inward (inset)</option>
+                <option value="outward">Outward (outset)</option>
+                <option value="both">Both (N each way)</option>
+            </param>
+
+            <param name="join" type="optiongroup" appearance="combo" gui-text="Corner join:">
+                <option value="miter">Miter (sharp)</option>
+                <option value="round">Round</option>
+                <option value="bevel">Bevel</option>
+            </param>
+
+            <param name="miterlimit" type="float" min="1" max="100" precision="1"
+                   gui-text="Miter limit:">4.0</param>
+        </page>
+
+        <page name="output" gui-text="Output">
+            <param name="method" type="optiongroup" appearance="radio" gui-text="Offset engine:">
+                <option value="lpe">Live path effect (built in, no dependencies)</option>
+                <option value="clipper">Flatten now (needs pyclipper)</option>
+            </param>
+
+            <param name="flatness" type="float" min="0.01" max="20" precision="2"
+                   gui-text="Curve flattening tolerance (px):"
+                   gui-description="pyclipper engine only. Smaller = more nodes, closer to the true curve.">0.25</param>
+
+            <param name="group" type="bool"
+                   gui-text="Put results in a group">true</param>
+
+            <param name="keep_original" type="bool"
+                   gui-text="Keep the original path">true</param>
+
+            <param name="fade" type="bool"
+                   gui-text="Fade opacity across the series">false</param>
+        </page>
+
+        <page name="help" gui-text="Help">
+            <label xml:space="preserve">Select one or more paths, then run.
+
+Each selected path is duplicated N times, with copy n offset by
+n x step. Shapes (rect, circle, star...) are converted to paths
+automatically; the original object is left untouched.
+
+ENGINES
+
+  Live path effect  Attaches Inkscape's own Offset LPE to each
+                    copy. Non-destructive: you can re-tune any
+                    ring afterwards in Path Effects. Flatten with
+                    Path &gt; Object to Path when you are done.
+
+  Flatten now       Approximates curves as polylines and offsets
+                    them with the Clipper library. Output is plain
+                    static path data. Requires pyclipper in
+                    Inkscape's Python.
+
+OPEN PATHS
+
+Neither engine produces a true parallel offset curve for an open
+path. Both treat the path as a region to be grown or shrunk, so an
+open path comes back as a closed outline. For open strokes, use
+Path &gt; Stroke to Path first, or draw the guide as a closed shape.</label>
+            <label appearance="url">https://inkscape.gitlab.io/extensions/documentation/</label>
+        </page>
+
+    </param>
+
+    <effect needs-live-preview="true">
+        <object-type>all</object-type>
+        <effects-menu>
+            <submenu name="Generate from Path"/>
+        </effects-menu>
+    </effect>
+
+    <script>
+        <command location="inx" interpreter="python">offset_series.py</command>
+    </script>
+</inkscape-extension>

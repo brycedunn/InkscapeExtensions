@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<inkscape-extension xmlns="http://www.inkscape.org/namespace/inkscape/extension">
+    <name>Crosshatch Fill</name>
+    <id>org.inkscape-extensions.filter.crosshatch_fill</id>
+
+    <param name="tab" type="notebook">
+
+        <page name="geometry" gui-text="Hatch">
+            <param name="units" type="optiongroup" appearance="combo" gui-text="Units:">
+                <option value="mm">mm</option>
+                <option value="cm">cm</option>
+                <option value="in">in</option>
+                <option value="px">px</option>
+                <option value="pt">pt</option>
+            </param>
+            <param name="hatch_distance" type="float" precision="3" min="0.01" max="1000.0"
+                   gui-text="Distance between hatches:"
+                   gui-description="Perpendicular spacing between parallel lines. Ignored when gradient spacing is enabled.">2.0</param>
+            <param name="primary_angle" type="float" precision="2" min="-360.0" max="360.0"
+                   gui-text="Primary angle (deg):"
+                   gui-description="0 = horizontal, 45 = '/', 90 = vertical. Measured counter-clockwise on canvas.">45.0</param>
+            <param name="cross_angle" type="float" precision="2" min="1.0" max="180.0"
+                   gui-text="Angle between sets (deg):"
+                   gui-description="Angular step added for each additional hatch set. 90 gives a classic square crosshatch.">90.0</param>
+            <param name="num_sets" type="int" min="1" max="8"
+                   gui-text="Number of hatch sets:"
+                   gui-description="1 = single hatch, 2 = crosshatch, 3+ = multi-directional hatch.">2</param>
+        </page>
+
+        <page name="gradient" gui-text="Gradient">
+            <param name="use_gradient" type="bool"
+                   gui-text="Use gradient spacing"
+                   gui-description="Vary the hatch spacing across the shape instead of keeping it constant.">false</param>
+            <separator/>
+            <param name="dist_min" type="float" precision="3" min="0.01" max="1000.0"
+                   gui-text="Spacing at start:">1.0</param>
+            <param name="dist_max" type="float" precision="3" min="0.01" max="1000.0"
+                   gui-text="Spacing at end:">6.0</param>
+            <param name="gradient_axis" type="optiongroup" appearance="combo"
+                   gui-text="Gradient direction:"
+                   gui-description="'Across the hatch' gives the strongest density sweep. An axis running parallel to the lines produces no variation.">
+                <option value="auto">Across the hatch (recommended)</option>
+                <option value="horizontal">Left to right</option>
+                <option value="vertical">Top to bottom</option>
+                <option value="custom">Custom angle</option>
+            </param>
+            <param name="gradient_angle" type="float" precision="2" min="-360.0" max="360.0"
+                   gui-text="Custom gradient angle (deg):">90.0</param>
+            <separator/>
+            <label appearance="header">Note</label>
+            <label xml:space="preserve">Start and end are measured along the gradient
+direction across the shape's bounding box.
+Setting both values equal falls back to uniform spacing.</label>
+        </page>
+
+        <page name="output" gui-text="Clipping &amp; Output">
+            <param name="clip_mode" type="optiongroup" appearance="combo"
+                   gui-text="Clipping:">
+                <option value="intersect">Trim lines to outline (real geometry)</option>
+                <option value="clip">SVG clip-path (display only)</option>
+                <option value="bbox">Bounding box only</option>
+            </param>
+            <label xml:space="preserve">Trim computes true intersections and honours the
+fill-rule, so holes stay open and the exported paths
+match what a plotter or cutter will actually draw.
+clip-path looks identical on screen but leaves the
+underlying lines full length.</label>
+            <separator/>
+            <param name="min_length" type="float" precision="3" min="0.0" max="100.0"
+                   gui-text="Discard segments shorter than:"
+                   gui-description="Removes hatch slivers near thin corners. Set to 0 to keep everything.">0.0</param>
+            <param name="single_path" type="bool"
+                   gui-text="Combine into one path"
+                   gui-description="Emit all hatch lines as subpaths of a single path element. Much smaller files and faster plotting.">true</param>
+            <param name="keep_original" type="bool"
+                   gui-text="Keep original shape">true</param>
+        </page>
+
+        <page name="style" gui-text="Style">
+            <param name="stroke_color" type="color" appearance="colorbutton"
+                   gui-text="Hatch colour:">255</param>
+            <param name="stroke_width" type="float" precision="3" min="0.001" max="50.0"
+                   gui-text="Line width (in the units above):">0.25</param>
+            <param name="line_cap" type="optiongroup" appearance="combo"
+                   gui-text="Line cap:">
+                <option value="butt">Butt</option>
+                <option value="round">Round</option>
+                <option value="square">Square</option>
+            </param>
+        </page>
+
+        <page name="preview" gui-text="Preview">
+            <label appearance="header">Live preview</label>
+            <label xml:space="preserve">Tick Inkscape's own "Live preview" checkbox at the
+bottom of this dialog to see the hatch update as you
+change values. Nothing is committed to the document
+until you press Apply.</label>
+            <separator/>
+            <param name="fast_preview" type="bool"
+                   gui-text="Fast preview (reduced fidelity)"
+                   gui-description="Skips exact trimming, coarsens curve flattening and caps the line count. Draws grey and dashed so it is never mistaken for the final result. Untick before applying.">false</param>
+            <label xml:space="preserve">Use this when live preview lags on complex outlines
+or very tight spacing. Remember to untick it before
+you apply, or you will commit the coarse version.</label>
+        </page>
+
+        <page name="help" gui-text="Help">
+            <label appearance="header">Crosshatch Fill</label>
+            <label xml:space="preserve">Select one or more shapes and apply. Groups are
+descended into automatically. Each shape gets its own
+hatch group, inserted just below it in z-order.</label>
+            <separator/>
+            <label appearance="header">Open paths</label>
+            <label xml:space="preserve">Open paths are closed implicitly for the fill test,
+the same way Inkscape renders them. If that is not
+what you want, run Path &gt; Stroke to Path first.</label>
+            <separator/>
+            <label appearance="header">Plotting</label>
+            <label xml:space="preserve">For pen plotting or cutting, use "Trim lines to
+outline", combine into one path, and set a minimum
+segment length to drop slivers that would otherwise
+cost a pen-up/pen-down cycle each.</label>
+        </page>
+
+    </param>
+
+    <effect needs-live-preview="true">
+        <object-type>all</object-type>
+        <effects-menu>
+            <submenu name="Generate from Path"/>
+        </effects-menu>
+    </effect>
+
+    <script>
+        <command location="inx" interpreter="python">crosshatch_fill.py</command>
+    </script>
+</inkscape-extension>
